@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import logging
+import math
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,6 @@ from fastapi.responses import (
     FileResponse,
     JSONResponse,
     PlainTextResponse,
-    StreamingResponse,
 )
 from PIL import Image, ImageOps, UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
@@ -28,7 +28,7 @@ from starlette.staticfiles import StaticFiles
 
 from ..config import VERSION, Settings
 from ..jobs import Library
-from .sse import job_stream
+from .sse import JobStreamingResponse, job_stream
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +41,10 @@ SSE_HEADERS = {
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 LIBRARY_SOURCE_LIMIT = 30 * 1024 * 1024
 LIBRARY_PREVIEW_MAX = 2048
+
+#: Multipart envelope (boundaries, part headers, small text fields) allowed on
+#: top of the image byte cap before the request body itself is refused.
+FORM_ENVELOPE_ALLOWANCE = 1024 * 1024
 
 WEB_ASSETS_MISSING = (
     "Vixel Studio's web client is not installed.\n"
@@ -58,6 +62,10 @@ class UploadRejected(Exception):
         self.code = code
         self.message = message
         self.status_code = status_code
+
+
+class _BodyTooLarge(Exception):
+    """The multipart request body exceeds the configured upload budget."""
 
 
 # ---------------------------------------------------------------------------
@@ -88,9 +96,12 @@ def _parse_float(value: str | None, default: float) -> float:
     if value is None:
         return default
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         return default
+    # NaN/Infinity serialize as invalid JSON (JSON.parse rejects them on the
+    # client), so non-finite parameters fall back to the documented default.
+    return parsed if math.isfinite(parsed) else default
 
 
 def _parse_int(value: str | None, default: int) -> int:
@@ -109,6 +120,46 @@ def _parse_optional_int(value: str | None) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _upload_limit_bytes(settings: Settings) -> int:
+    return max(0, int(settings.max_upload_mb)) * 1024 * 1024
+
+
+async def _parse_job_form(request: Request, limit: int) -> Any:
+    """Parse the multipart form while refusing a body larger than ``limit``.
+
+    ``request.form()`` otherwise buffers the whole request before the route can
+    enforce ``max_upload_mb``. A declared Content-Length over budget is refused
+    without reading anything; otherwise a counting receive bounds chunked or
+    lying clients while the multipart parser streams to its spool file.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            declared_bytes = int(declared)
+        except (TypeError, ValueError):
+            declared_bytes = -1
+        if declared_bytes > limit:
+            raise _BodyTooLarge
+
+    receive = request._receive
+    seen = 0
+
+    async def limited_receive() -> Any:
+        nonlocal seen
+        message = await receive()
+        if message.get("type") == "http.request":
+            seen += len(message.get("body", b""))
+            if seen > limit:
+                raise _BodyTooLarge
+        return message
+
+    request._receive = limited_receive
+    try:
+        return await request.form()
+    finally:
+        request._receive = receive
 
 
 def _status(service: Any) -> dict[str, Any]:
@@ -403,13 +454,22 @@ def create_app(settings: Settings | None = None, service: Any = None) -> FastAPI
 
     @app.post("/api/jobs")
     async def create_job(request: Request) -> Any:
+        current_settings = request.app.state.settings
+        max_upload_bytes = _upload_limit_bytes(current_settings)
         try:
-            form = await request.form()
+            form = await _parse_job_form(
+                request, max_upload_bytes + FORM_ENVELOPE_ALLOWANCE
+            )
+        except _BodyTooLarge:
+            return _error_response(
+                413,
+                "image_too_large",
+                f"image exceeds the {current_settings.max_upload_mb} MB upload limit",
+            )
         except Exception as exc:
             logger.warning("could not parse the job form: %s", exc)
             return _error_response(400, "invalid_image", "could not parse the multipart form")
         try:
-            current_settings = request.app.state.settings
             current_service = request.app.state.service
             demo = _truthy(_form_value(form, "demo"))
 
@@ -439,7 +499,7 @@ def create_app(settings: Settings | None = None, service: Any = None) -> FastAPI
                 upload = form.get("image")
                 if not isinstance(upload, UploadFile):
                     return _error_response(400, "invalid_image", "an image file is required")
-                max_bytes = max(0, int(current_settings.max_upload_mb)) * 1024 * 1024
+                max_bytes = max_upload_bytes
                 data = await upload.read(max_bytes + 1)
                 if len(data) > max_bytes:
                     return _error_response(
@@ -477,8 +537,10 @@ def create_app(settings: Settings | None = None, service: Any = None) -> FastAPI
                 logger.exception("could not start job")
                 return _error_response(500, "internal", f"could not start job: {exc}")
 
-            return StreamingResponse(
+            return JobStreamingResponse(
                 job_stream(request, current_service, handle),
+                service=current_service,
+                job_id=str(getattr(handle, "id", "")),
                 media_type="text/event-stream",
                 headers=dict(SSE_HEADERS),
             )

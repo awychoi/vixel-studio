@@ -40,6 +40,7 @@ so a repeat of the same image skips the 3-4 s vision encode. Set
 
 from __future__ import annotations
 
+import codecs
 import io
 import logging
 import os
@@ -74,15 +75,109 @@ _LAYOUT_HINT = (
 # --------------------------------------------------------------------------
 
 
+def _build_byte_decoder() -> dict[str, int]:
+    """The GPT-2 byte-level alphabet, as used by ``tokenizers.ByteLevel``.
+
+    Byte values that are printable ASCII map to themselves; the rest map into
+    the U+0100..U+0185 private range so every byte has a printable character.
+    """
+    char_to_bytes: dict[str, int] = {}
+    limits = [0, ord("!"), ord("~") + 1, ord("¡"), ord("¬") + 1, ord("®"), ord("ÿ") + 1]
+    n = 0
+    for index, (start, stop) in enumerate(zip(limits, limits[1:], strict=False)):
+        if index % 2 == 0:
+            for value in range(start, stop):
+                char_to_bytes[chr(2**8 + n)] = value
+                n += 1
+        else:
+            for value in range(start, stop):
+                char_to_bytes[chr(value)] = value
+    return char_to_bytes
+
+
+_BYTE_DECODER = _build_byte_decoder()
+# id(tokenizer) -> (tokenizer, byte table). The strong reference keeps the id
+# from being reused while the entry exists; the table is built once per tokenizer
+# (~130 ms for the 128k-entry checkpoint vocab) instead of once per job.
+_BYTE_TOKEN_TABLES: dict[int, tuple[Any, list[bytes | None]]] = {}
+
+
+def _byte_level_token_table(tokenizer: Any) -> list[bytes | None] | None:
+    """Return ``id -> token bytes`` for a plain byte-level tokenizer, else None.
+
+    Only a direct ``ByteLevel`` decoder is accepted. SentencePiece and
+    composite decoders need their own normalisation rules, so they keep using
+    the window decoder below.
+    """
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None:
+        backend = getattr(tokenizer, "_tokenizer", None)
+    decoder = getattr(backend, "decoder", None)
+    if decoder is None or type(decoder).__name__ != "ByteLevel":
+        return None
+    if getattr(tokenizer, "clean_up_tokenization_spaces", False):
+        # HF's decode() would post-process spaces; a raw byte concatenation
+        # would then no longer match it.
+        return None
+    vocab = getattr(tokenizer, "vocab", None)
+    convert = getattr(tokenizer, "convert_ids_to_tokens", None)
+    if not isinstance(vocab, dict) or not callable(convert):
+        return None
+
+    key = id(tokenizer)
+    cached = _BYTE_TOKEN_TABLES.get(key)
+    if cached is not None and cached[0] is tokenizer:
+        return cached[1]
+
+    try:
+        max_id = max((int(value) for value in vocab.values()), default=-1)
+    except (TypeError, ValueError):
+        return None
+    if max_id < 0:
+        return None
+
+    table: list[bytes | None] = [None] * (max_id + 1)
+    for token, raw_id in vocab.items():
+        try:
+            token_id = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= token_id <= max_id:
+            continue
+        value = token
+        try:
+            converted = convert(token_id)
+        except Exception:  # noqa: BLE001 - fall back to the vocab spelling
+            converted = None
+        if isinstance(converted, str) and converted:
+            value = converted
+        if not isinstance(value, str):
+            continue
+        if all(char in _BYTE_DECODER for char in value):
+            table[token_id] = bytes(_BYTE_DECODER[char] for char in value)
+        else:
+            # Added/special tokens are emitted literally by ByteLevel.
+            try:
+                table[token_id] = value.encode("utf-8")
+            except UnicodeEncodeError:  # pragma: no cover - defensive
+                table[token_id] = None
+
+    _BYTE_TOKEN_TABLES[key] = (tokenizer, table)
+    return table
+
+
 class IncrementalDetokenizer:
     """Detokenise a growing token stream without re-decoding the whole prefix.
 
-    Decoding the full id list after every token is O(n²) and gets expensive for
-    a 20k-token SVG. Instead we decode a bounded window of the most recent ids
-    and emit only the new text. When the window slides, the fresh decode might
-    not literally start with the previous one, so the new suffix is found by
-    matching the longest suffix of the already-emitted text that is a prefix of
-    the window decode.
+    Byte-level BPE tokenizers (including the Unlimited-SVG/DeepSeek tokenizer)
+    are handled by decoding each token to bytes and feeding an incremental
+    UTF-8 decoder. That is exact: the concatenated deltas equal
+    ``tokenizer.decode(all_ids)`` even when a multi-byte character is split
+    across several tokens (a naive window decode emits U+FFFD or duplicates
+    text there).
+
+    Other tokenizers fall back to decoding a bounded window of recent ids and
+    emitting only the new suffix. ``window`` only affects that fallback.
     """
 
     def __init__(self, tokenizer: Any, window: int = 32) -> None:
@@ -90,13 +185,36 @@ class IncrementalDetokenizer:
         self._window = max(2, int(window))
         self._ids: list[int] = []
         self._emitted = ""
+        self._byte_table = _byte_level_token_table(tokenizer)
+        self._utf8: Any = (
+            codecs.getincrementaldecoder("utf-8")("replace")
+            if self._byte_table is not None
+            else None
+        )
+        self._finished = False
 
     @property
     def text(self) -> str:
         return self._emitted
 
+    @property
+    def byte_level(self) -> bool:
+        """True when the exact byte-level path is in use."""
+        return self._byte_table is not None
+
     def push(self, token_id: int) -> str:
         token_id = int(token_id)
+
+        if self._byte_table is not None:
+            if self._finished or not 0 <= token_id < len(self._byte_table):
+                return ""
+            token_bytes = self._byte_table[token_id]
+            if not token_bytes:
+                return ""
+            text = self._utf8.decode(token_bytes, final=False)
+            self._emitted += text
+            return text
+
         # Decode the token ids that will still be in the window after the push
         # (dropping the oldest one if the window is full). That text is exactly
         # the prefix of the fresh window decode, even when consecutive tokens
@@ -118,6 +236,15 @@ class IncrementalDetokenizer:
             delta = self._overlap_delta(tail)
         self._emitted += delta
         return delta
+
+    def finish(self) -> str:
+        """Flush any incomplete trailing bytes (byte-level path only)."""
+        if self._byte_table is None or self._finished:
+            return ""
+        self._finished = True
+        text = self._utf8.decode(b"", final=True)
+        self._emitted += text
+        return text
 
     def _decode(self, ids: list[int]) -> str:
         text = self._tokenizer.decode(ids)
@@ -366,17 +493,35 @@ class MLXBackend:
             raise BackendUnavailable(f"mlx/numpy import failed: {exc}") from exc
 
         if params.seed is not None:
+            # mlx.random.seed() rejects negative integers; the HTTP edge accepts
+            # any int, so fold the seed into the unsigned 32-bit space.
             try:
-                mx.random.seed(int(params.seed))
+                mx.random.seed(int(params.seed) & 0xFFFFFFFF)
             except Exception:  # noqa: BLE001 - seeding is best effort
                 logger.debug("could not seed mlx random generator", exc_info=True)
 
         kv_cache: list[Any] | None = None
         logits: Any | None = None
+        embeds: Any | None = None
         try:
             embeds, input_ids, vision_tokens, cache_hit = self._prepare_inputs(image, mx, np)
             prompt_tokens = self._sequence_length(input_ids)
             self._record_vision(vision_tokens, prompt_tokens)
+            if cancel.is_set():
+                return
+
+            # The expensive vision encode ends here. The zero-token marker lets
+            # the worker attribute the time before it to `encoding` and the
+            # language-model prefill that follows to `prefill`.
+            diagnostic: dict[str, Any] = {
+                "phase": "prefill",
+                "prompt_tokens": prompt_tokens,
+                "vision_tokens": vision_tokens,
+                "cache_hit": cache_hit,
+            }
+            if self.warning:
+                diagnostic["warnings"] = [self.warning]
+            yield GenChunk(text="", tokens=0, meta=diagnostic)
             if cancel.is_set():
                 return
 
@@ -385,9 +530,9 @@ class MLXBackend:
                 logits = self._model.language_model(
                     input_ids, inputs_embeds=embeds, cache=kv_cache
                 ).logits[:, -1]
-            except AttributeError as exc:
+            except (AttributeError, TypeError) as exc:
                 raise BackendUnavailable(
-                    f"checkpoint prefill failed (missing attribute: {exc}); {_LAYOUT_HINT}"
+                    f"checkpoint prefill failed ({type(exc).__name__}: {exc}); {_LAYOUT_HINT}"
                 ) from exc
 
             detokenizer = IncrementalDetokenizer(self._processor.tokenizer)
@@ -407,26 +552,25 @@ class MLXBackend:
                 except Exception as exc:  # noqa: BLE001 - surface a useful message
                     raise RuntimeError(f"MLX sampling failed: {exc}") from exc
                 if token_id == EOS_ID:
-                    return
+                    break
 
                 delta = detokenizer.push(token_id)
-                meta: dict[str, Any] = {}
-                if first:
-                    meta = {
-                        "prompt_tokens": prompt_tokens,
-                        "vision_tokens": vision_tokens,
-                        "cache_hit": cache_hit,
-                    }
-                yield GenChunk(text=delta, tokens=1, first=first, meta=meta)
+                yield GenChunk(text=delta, tokens=1, first=first)
                 first = False
                 if cancel.is_set():
                     return
                 try:
                     logits = self._model.language_model(token[None], cache=kv_cache).logits[:, -1]
-                except AttributeError as exc:
+                except (AttributeError, TypeError) as exc:
                     raise BackendUnavailable(
-                        f"checkpoint decode failed (missing attribute: {exc}); {_LAYOUT_HINT}"
+                        f"checkpoint decode failed ({type(exc).__name__}: {exc}); {_LAYOUT_HINT}"
                     ) from exc
+
+            # Flush a trailing incomplete UTF-8 sequence so the concatenated
+            # deltas always equal tokenizer.decode(ids). This is not a token.
+            tail = detokenizer.finish()
+            if tail:
+                yield GenChunk(text=tail, tokens=0)
         finally:
             # Drop the KV cache (which can be several GB) before returning to
             # the worker, whether we finished, cancelled or raised.
@@ -451,12 +595,11 @@ class MLXBackend:
         if self._cache_enabled():
             hit = self._load_cached_embeddings(cache_path, mx, np)
             if hit is not None:
-                embeds, input_ids, mask, cached_vision = hit
-                vision_tokens = (
-                    cached_vision
-                    if cached_vision is not None
-                    else self._vision_tokens(None, mask, np)
-                )
+                embeds, input_ids, _mask, cached_vision = hit
+                # Do not infer the count from the mask on a cache hit: the mask
+                # covers row/view separators too (1057 vs 1024), which would
+                # emit a bogus "expected 1024" warning. Unknown stays unknown.
+                vision_tokens = cached_vision
                 logger.debug("vision embedding cache hit for %s", image.sha256)
                 return embeds, input_ids, vision_tokens, True
             logger.debug("vision embedding cache miss for %s", image.sha256)
@@ -597,14 +740,24 @@ class MLXBackend:
             mask = data["image_seq_mask"]
             if int(embeds.ndim) != 3 or int(input_ids.ndim) != 2:
                 raise ValueError("unexpected cache tensor rank")
+            if int(mask.ndim) != 2:
+                raise ValueError("unexpected cache mask rank")
+            if int(embeds.shape[0]) != 1 or int(input_ids.shape[0]) != 1:
+                raise ValueError("unexpected cache batch size")
+            if int(embeds.shape[2]) <= 0:
+                raise ValueError("cache embeddings have no hidden dimension")
             if int(embeds.shape[1]) != int(input_ids.shape[1]):
                 raise ValueError("cache embedding/token length mismatch")
+            if int(mask.shape[-1]) != int(input_ids.shape[1]):
+                raise ValueError("cache mask/token length mismatch")
             cached_vision: int | None = None
             if "num_image_tokens" in data:
                 try:
-                    cached_vision = int(np.asarray(data["num_image_tokens"]).sum())
+                    count = int(np.asarray(data["num_image_tokens"]).sum())
                 except Exception:  # noqa: BLE001 - older cache format
-                    cached_vision = None
+                    count = -1
+                # -1 records "unknown"; older caches stored 0 for it.
+                cached_vision = count if count > 0 else None
             return embeds, input_ids, mask, cached_vision
         except Exception:  # noqa: BLE001 - a corrupt cache is simply a miss
             logger.debug("ignoring invalid embedding cache %s", path, exc_info=True)
@@ -627,17 +780,19 @@ class MLXBackend:
         # already end with it, so the temp file must carry the real extension
         # before it is atomically renamed into place.
         tmp = path.with_name(f"{path.stem}.tmp.safetensors")
+        # Keep the exact dtype the prefill used. Coercing to bf16 here would
+        # make a cache hit subtly different from a cache miss for models whose
+        # vision features are float32, and greedy token ids could diverge.
+        token_count = -1 if vision_tokens is None else int(vision_tokens)
         try:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             save(
                 str(tmp),
                 {
-                    "inputs_embeds": mx.array(embeds).astype(mx.bfloat16),
+                    "inputs_embeds": mx.array(embeds),
                     "input_ids": mx.array(input_ids).astype(mx.int32),
                     "image_seq_mask": mx.array(mask).astype(mx.int32),
-                    "num_image_tokens": mx.array(
-                        [int(vision_tokens or 0)], dtype=mx.int32
-                    ),
+                    "num_image_tokens": mx.array([token_count], dtype=mx.int32),
                 },
             )
             tmp.replace(path)

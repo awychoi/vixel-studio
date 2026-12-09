@@ -280,16 +280,40 @@ _URL_ATTRIBUTES: frozenset[str] = frozenset(
         "marker-start",
         "marker-mid",
         "marker-end",
+        # ``cursor`` accepts a CSS url() and would otherwise fetch the network.
+        "cursor",
         "style",
     }
 )
 
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+# CSS backslash escapes: ``\HHHHHH`` (optional trailing whitespace) or any
+# single escaped character.  Model output can use them to hide ``url``,
+# ``@import`` or ``javascript:`` from a naive regex, so decode first.
+_CSS_ESCAPE_RE = re.compile(
+    r"\\(?:([0-9a-fA-F]{1,6})[ \t\r\n\f]?|(.))", re.DOTALL
+)
 _CSS_IMPORT_RE = re.compile(r"@import\b[^;]*(?:;|$)", re.IGNORECASE | re.MULTILINE)
 _CSS_URL_RE = re.compile(r"url\(\s*([^)]*)\)", re.IGNORECASE)
 _CSS_EXPRESSION_RE = re.compile(r"expression\s*\([^)]*\)?", re.IGNORECASE)
 _CSS_JAVASCRIPT_RE = re.compile(r"javascript\s*:[^;]*;?", re.IGNORECASE)
 _CSS_BINDING_RE = re.compile(r"-moz-binding\s*:[^;]*;?", re.IGNORECASE)
 _CSS_BEHAVIOR_RE = re.compile(r"behavior\s*:[^;]*;?", re.IGNORECASE)
+_CSS_SCHEME_RE = re.compile(
+    r"\b(?:https?|ftp|file|data|blob|javascript|vbscript)\s*:", re.IGNORECASE
+)
+_CSS_DOUBLE_SLASH_RE = re.compile(r"//")
+# Functions that accept a bare string URL (``image-set("https://…")``), which
+# ``url(...)`` filtering alone would miss.  The function name is removed, which
+# makes the surrounding declaration invalid and therefore inert.
+_CSS_IMAGE_SET_RE = re.compile(r"(?<![\w-])(?:-webkit-)?image-set\s*\(", re.IGNORECASE)
+_CSS_IMAGE_FN_RE = re.compile(r"(?<![\w-])image\s*\(", re.IGNORECASE)
+# Quoted strings that look like a URL (contain a slash/backslash/colon).  A
+# browser can fetch these from string-accepting image functions, and after the
+# function name is stripped they are at best inert; remove them outright.
+_CSS_QUOTED_URLISH_RE = re.compile(
+    r'"[^"]*[/\\:][^"]*"|\'[^\']*[/\\:][^\']*\'', re.DOTALL
+)
 
 _UNIT_NUMBER_RE = re.compile(
     r"\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(?:px|pt)?\s*"
@@ -298,6 +322,15 @@ _VIEWBOX_SPLIT_RE = re.compile(r"[\s,]+")
 
 DEFAULT_VIEWBOX = "0 0 2048 2048"
 MAX_COORDINATE = 1e7
+
+# Hard bounds on the final document so a pathological generation cannot turn
+# into a browser/CPU/memory problem at the storage/serving boundary.
+MAX_DOCUMENT_DEPTH = 256
+MAX_DOCUMENT_ELEMENTS = 50_000
+MAX_ELEMENT_ATTRIBUTES = 256
+MAX_WARNINGS = 100
+
+_COMMENT_OR_CDATA_RE = re.compile(r"<!--.*?-->|<!\[CDATA\[.*?\]\]>", re.DOTALL)
 
 
 def canonical_element(name: str) -> str | None:
@@ -335,23 +368,55 @@ def normalize_attr_name(name: str) -> str:
     return CAMEL_ATTRIBUTES.get(name.lower(), name)
 
 
+def _decode_css_escapes(text: str) -> str:
+    """Decode CSS backslash escapes so detection sees the real token.
+
+    ``\\75 rl(`` is ``url(`` to a browser; stripping/decoding escapes first
+    closes the trivial regex-evasion bypass.  Invalid code points become U+FFFD.
+    """
+
+    def replace(match: re.Match[str]) -> str:
+        hexdigits, escaped = match.groups()
+        if hexdigits is not None:
+            codepoint = int(hexdigits, 16)
+            if codepoint == 0 or codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+                return "\ufffd"
+            return chr(codepoint)
+        if escaped in "\r\n\f":
+            # Escaped newline is a line continuation (no token at all).
+            return ""
+        return escaped
+
+    return _CSS_ESCAPE_RE.sub(replace, text)
+
+
 def strip_css(text: str) -> str:
     """Remove network/script-capable constructs from a CSS snippet.
 
-    Drops ``@import`` rules, every ``url(...)`` that is not a same-document
-    ``#fragment``, ``expression(...)``, ``javascript:``, old IE ``behavior:``
-    and ``-moz-binding``.  Never raises; non-string input yields ``""``.
+    Drops CSS comments, ``@import`` rules, every ``url(...)`` that is not a
+    same-document ``#fragment``, ``expression(...)``, ``javascript:``, old IE
+    ``behavior:``, ``-moz-binding``, bare string-URL functions (``image-set``)
+    and any remaining absolute/protocol-relative URL.  CSS escapes are decoded
+    first so obfuscated spellings are still caught.  Never raises; non-string
+    input yields ``""``.
     """
     if not isinstance(text, str):
         return ""
     if not text:
         return ""
-    cleaned = _CSS_IMPORT_RE.sub("", text)
+    cleaned = _CSS_COMMENT_RE.sub("", text)
+    cleaned = _decode_css_escapes(cleaned)
+    cleaned = _CSS_IMPORT_RE.sub("", cleaned)
     cleaned = _CSS_URL_RE.sub(_strip_css_url, cleaned)
+    cleaned = _CSS_IMAGE_SET_RE.sub("", cleaned)
+    cleaned = _CSS_IMAGE_FN_RE.sub("", cleaned)
+    cleaned = _CSS_QUOTED_URLISH_RE.sub("", cleaned)
     cleaned = _CSS_EXPRESSION_RE.sub("", cleaned)
     cleaned = _CSS_JAVASCRIPT_RE.sub("", cleaned)
     cleaned = _CSS_BINDING_RE.sub("", cleaned)
     cleaned = _CSS_BEHAVIOR_RE.sub("", cleaned)
+    cleaned = _CSS_SCHEME_RE.sub("", cleaned)
+    cleaned = _CSS_DOUBLE_SLASH_RE.sub("", cleaned)
     return cleaned
 
 
@@ -449,6 +514,34 @@ def derive_viewbox(width: object, height: object) -> str:
     return DEFAULT_VIEWBOX
 
 
+def _contains_doctype(svg: str) -> bool:
+    """True when a real DTD/DOCTYPE declaration appears outside CDATA/comments."""
+    stripped = _COMMENT_OR_CDATA_RE.sub("", svg).lower()
+    return "<!doctype" in stripped or "<!entity" in stripped
+
+
+def _subtree_text(element: object) -> str:
+    """Collect all descendant text (and tails) iteratively, depth-safe."""
+    parts: list[str] = []
+    if element.text:
+        parts.append(element.text)
+    stack: list[tuple[object, object]] = [(element, iter(element))]
+    while stack:
+        node, iterator = stack[-1]
+        try:
+            child = next(iterator)
+        except StopIteration:
+            stack.pop()
+            tail = getattr(node, "tail", None)
+            if stack and tail:
+                parts.append(tail)
+            continue
+        if child.text:
+            parts.append(child.text)
+        stack.append((child, iter(child)))
+    return "".join(parts)
+
+
 def sanitize_document(svg: str) -> tuple[str, list[str]]:
     """Sanitize a complete SVG document with the same policy as the scanner.
 
@@ -457,61 +550,122 @@ def sanitize_document(svg: str) -> tuple[str, list[str]]:
     external references injected through the input image). Serve and store only
     the output of this function. Returns ``("", reasons)`` when nothing safe can
     be recovered.
+
+    Hardening on top of the per-element allowlist: DOCTYPE/ENTITY declarations
+    are rejected outright (no entity expansion or XXE), cleaning is iterative
+    with a depth cap (no ``RecursionError``), attributes-per-element and
+    elements-per-document are capped, and the *entire* text content of a
+    ``<style>`` subtree is scrubbed (child-element text included).
     """
     import xml.etree.ElementTree as ET
 
     warnings: list[str] = []
+    seen: set[str] = set()
+
+    def warn(message: str) -> None:
+        if message not in seen and len(warnings) < MAX_WARNINGS:
+            seen.add(message)
+            warnings.append(message)
+
     if not isinstance(svg, str) or not svg.strip():
         return "", ["empty document"]
+    if _contains_doctype(svg):
+        return "", ["DOCTYPE/ENTITY declarations are not allowed"]
     try:
         root = ET.fromstring(svg)
-    except ET.ParseError as exc:
+    except Exception as exc:  # noqa: BLE001 - every parse failure is a clean reject
         return "", [f"unparseable SVG: {exc}"]
 
     def local(tag: str) -> str:
         return tag.rsplit("}", 1)[-1] if "}" in tag else tag
 
-    def clean(element: ET.Element, is_root: bool = False) -> ET.Element | None:
+    root_name = local(root.tag)
+    if canonical_element(root_name) != "svg":
+        return "", [f"root element is <{root_name}>, not <svg>"]
+
+    dropped_attributes = 0
+
+    def clean_element(element: ET.Element) -> bool:
+        """Sanitize one element's tag and attributes in place."""
+        nonlocal dropped_attributes
         name = local(element.tag)
         canon = canonical_element(name)
         if canon is None or should_drop_element(name):
-            if not is_root:
-                warnings.append(f"dropped <{name}>")
-            return None
+            return False
         element.tag = f"{{{SVG_NAMESPACE}}}{canon}"
-        for key in list(element.attrib):
-            value = element.attrib[key]
+        items = list(element.attrib.items())
+        if len(items) > MAX_ELEMENT_ATTRIBUTES:
+            warn("too many attributes on one element; extras dropped")
+            for key, _ in items[MAX_ELEMENT_ATTRIBUTES:]:
+                del element.attrib[key]
+            items = items[:MAX_ELEMENT_ATTRIBUTES]
+        for key, value in items:
             attr_name = local(key)
             if key.startswith(f"{{{XLINK_NAMESPACE}}}"):
-                if attr_name == "href" and value.strip().startswith("#"):
+                if attr_name.lower() == "href" and value.strip().startswith("#"):
                     del element.attrib[key]
                     element.set("href", value.strip())
                 else:
                     del element.attrib[key]
-                    warnings.append("dropped external xlink reference")
+                    warn("dropped external xlink reference")
                 continue
             if key.startswith("{"):
                 del element.attrib[key]
+                dropped_attributes += 1
                 continue
             cleaned = sanitize_attr(attr_name, value)
             if cleaned is None:
                 del element.attrib[key]
-                if attr_name.lower() not in {"xmlns"}:
-                    warnings.append(f"dropped attribute {attr_name}")
+                if attr_name.lower() != "xmlns":
+                    # Model output can carry thousands of junk attributes on
+                    # one element; one summary beats a wall of warnings.
+                    dropped_attributes += 1
             else:
                 canonical_name, canonical_value = cleaned
                 if canonical_name != attr_name:
                     del element.attrib[key]
                 element.set(canonical_name, canonical_value)
-        if canon == "style" and element.text:
-            element.text = strip_css(element.text)
-        for child in list(element):
-            if clean(child) is None:
-                element.remove(child)
-        return element
+        return True
 
-    if clean(root, is_root=True) is None:
-        return "", warnings + ["dropped root element"]
+    # Iterative top-down traversal: recursion here is a resource-exhaustion bug.
+    count = 0
+    stack: list[tuple[ET.Element, int, ET.Element | None]] = [(root, 0, None)]
+    while stack:
+        element, depth, parent = stack.pop()
+        count += 1
+        if count > MAX_DOCUMENT_ELEMENTS:
+            warn("too many elements; remaining content dropped")
+            if parent is not None:
+                parent.remove(element)
+            continue
+        name = local(element.tag)
+        if not clean_element(element):
+            if parent is not None:
+                parent.remove(element)
+                warn(f"dropped <{name}>")
+            else:
+                return "", warnings + ["dropped root element"]
+            continue
+        if depth >= MAX_DOCUMENT_DEPTH:
+            if len(element):
+                warn("maximum nesting depth reached; deeper content dropped")
+                for child in list(element):
+                    element.remove(child)
+            continue
+        if local(element.tag) == "style":
+            # CSS lives in the style subtree's textContent in a real DOM, so
+            # scrub every descendant text node, not just element.text, and
+            # drop the child elements (they are not valid here anyway).
+            element.text = strip_css(_subtree_text(element)) or None
+            for child in list(element):
+                element.remove(child)
+            continue
+        for child in list(element):
+            stack.append((child, depth + 1, element))
+
+    if dropped_attributes:
+        warn(f"dropped {dropped_attributes} attribute(s) not in the allowlist")
+
     ET.register_namespace("", SVG_NAMESPACE)
     ET.register_namespace("xlink", XLINK_NAMESPACE)
     try:

@@ -4,10 +4,11 @@ A local, live-streaming studio for [Baidu Unlimited-SVG](https://github.com/baid
 drop an image and watch a 3.34B-parameter model draw it as an editable SVG, token by
 token. Everything runs on your Mac — no account, no upload, no cloud round-trip.
 
+<img src="docs/assets/studio.jpg" alt="Vixel Studio tracing an image into an SVG" width="100%">
+
 > Status: pre-1.0. The studio is a small FastAPI app with a plain HTML/CSS/JS client.
 > Real generation needs Apple Silicon (MLX) and a local checkpoint; the demo path needs
-> neither. There is no checked-in screenshot — the UI is served live, so run
-> `uv run vixel demo` to see it.
+> neither.
 
 ## Why
 
@@ -29,9 +30,9 @@ uv run vixel demo       # bundled trace, no weights, no MLX
 uv run vixel serve      # real model; needs weights + the mlx extra
 ```
 
-`demo` opens the UI in demo mode. `serve` opens the same UI with the MLX backend; if the
-model is missing it reports `model_unavailable` and tells you how to fetch it. For real
-generation also install MLX on Apple Silicon:
+`vixel demo` opens the UI in demo mode. `vixel serve` prints the URL (pass `--open` to
+launch a browser) and uses the MLX backend; if the model is missing it reports
+`model_unavailable` and tells you how to fetch it. For real generation also install MLX:
 
 ```bash
 uv sync --extra dev --extra mlx
@@ -104,7 +105,7 @@ VIXEL_MODEL_DIR=models/Unlimited-SVG-bf16 uv run vixel serve
 
 The prompt is fixed (`<image> SVG:`); there is no text conditioning. One job runs at a
 time so the GPU is never split. The first token can take several seconds while the vision
-encoder runs; after that the reference rate is ~200 tokens/s on an M1 Max with 8-bit
+encoder runs; after that this M1 Max/8-bit build decodes at ~160 tokens/s (measured)
 weights.
 
 ### Configuration
@@ -170,7 +171,7 @@ More: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · model/preprocessing detail
 | **`model_unavailable` / no MLX** | `uv sync --extra dev --extra mlx`; confirm you are on Apple Silicon. `uv run vixel doctor` prints whether `mlx`/`mlx_vlm` import. Demo mode works without them. |
 | **No weights** | `uv run vixel fetch-model`, then `uv run vixel serve`. Check `VIXEL_MODEL_DIR` if the checkpoint lives elsewhere. `doctor` lists checkpoints it can see. |
 | **Port already in use** | `uv run vixel serve --port 8766`, or set `VIXEL_PORT=8766`. `run.command` uses the same variable. If another Vixel is already on the port, the CLI offers to open it instead. |
-| **Slow first token** | Expected: 1024 vision tokens take ~3–4 s to encode before the first text token, plus model load. Subsequent tokens stream at roughly 200 tok/s (M1 Max, 8-bit). The UI shows `encoding`/`prefill` phases. |
+| **Slow first token** | Expected: 1024 vision tokens take ~3–4 s to encode before the first text token, plus model load. Subsequent tokens stream at roughly 160 tok/s decode on this M1 Max/8-bit build (measured). The UI shows `encoding`/`prefill` phases. |
 | **Vision tokens != 1024** | The backend records a warning and `tools/parity.py` prints the observed count. The conversion or preprocessing does not match the expected vision prefix. Re-run parity, inspect the conversion/config, and do not trust that output. |
 | **Loops or repetition** | Raise temperature for photos (0.5–0.8); keep charts near 0–0.3. Lower `max_tokens` if a run is going in circles and cancel it. |
 | **Truncated/invalid SVG** | The model hit the 30,000-token ceiling, emitted a loop, or stopped early. The studio auto-closes tags and validates; if `valid=false`, try a lower temperature/higher max_tokens, or a simpler image. |
@@ -241,7 +242,7 @@ are intentionally respected, so model tooling and docs live under `tools/` and `
 - **One job at a time.** A single GPU slot; concurrent requests get `409 busy`.
 - **Local only by default.** The server binds localhost and has no auth. Do not expose it
   to an untrusted network without putting an authenticating proxy in front.
-- **~200 tok/s reference decode.** A 20k-token SVG is on the order of a minute, not instant.
+- **~160 tok/s measured decode (8-bit, M1 Max).** A 20k-token SVG is on the order of two minutes, not instant.
 - **No agent/repair loop.** The model gets one attempt; the studio repairs syntax and
   reports validity, but it does not re-prompt or iteratively improve the drawing.
 - **2048² canvas and a 30k-token model ceiling** (20k by default in the studio). Dense

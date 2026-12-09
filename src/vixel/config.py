@@ -41,7 +41,7 @@ class Settings:
     fixtures_dir: Path = field(default_factory=lambda: REPO_ROOT / "fixtures")
     max_upload_mb: int = 30
     max_tokens: int = 20000
-    demo_rate: float = 180.0
+    demo_rate: float = 420.0
     demo_trace: str = "real-sunset.jsonl"
 
     @classmethod

@@ -65,10 +65,24 @@ def _open_when_ready(url: str, host: str, port: int) -> None:
     threading.Thread(target=run, daemon=True, name="vixel-open").start()
 
 
-def _serve(args: argparse.Namespace, *, demo: bool) -> int:
-    settings = Settings.from_env().with_overrides(
-        host=args.host, port=args.port, backend="fake" if demo else args.backend
+def resolve_serve_settings(args: argparse.Namespace, *, demo: bool) -> Settings:
+    """Merge CLI flags over ``VIXEL_*`` env settings.
+
+    ``--host``/``--backend`` default to ``None`` (not to their documented
+    defaults) so an omitted flag keeps the environment value instead of
+    silently overriding it: ``VIXEL_BACKEND=mlx vixel serve`` used to run
+    ``auto``, and ``VIXEL_HOST=0.0.0.0`` used to bind ``127.0.0.1``.
+    """
+    settings = Settings.from_env()
+    return settings.with_overrides(
+        host=args.host or settings.host,
+        port=args.port if args.port is not None else settings.port,
+        backend="fake" if demo else (args.backend or settings.backend),
     )
+
+
+def _serve(args: argparse.Namespace, *, demo: bool) -> int:
+    settings = resolve_serve_settings(args, demo=demo)
     settings.ensure_dirs()
     base = f"http://{settings.host}:{settings.port}"
     url = f"{base}/?demo=1" if demo else base
@@ -85,9 +99,11 @@ def _serve(args: argparse.Namespace, *, demo: bool) -> int:
     from .server.app import create_app
 
     app = create_app(settings)
+    service = getattr(app.state, "service", None)
+    backend_id = getattr(getattr(service, "backend", None), "id", "unknown")
     print(BANNER)
     print(f"  {url}")
-    print(f"  backend: {'demo trace' if demo else settings.backend}")
+    print(f"  backend: {'demo trace' if demo else backend_id}")
     print("  ctrl-c to stop\n")
     if args.open:
         _open_when_ready(url, settings.host, settings.port)
@@ -110,6 +126,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_demo(args: argparse.Namespace) -> int:
+    # The demo command is a one-click experience: always open the page.
+    args.open = True
     return _serve(args, demo=True)
 
 
@@ -230,9 +248,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     def serve_args(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--host", default="127.0.0.1")
+        p.add_argument("--host", default=None)
         p.add_argument("--port", type=int, default=None)
-        p.add_argument("--backend", choices=["auto", "mlx", "fake"], default="auto")
+        p.add_argument("--backend", choices=["auto", "mlx", "fake"], default=None)
         p.add_argument("--open", action="store_true", help="open the browser when ready")
         p.add_argument("--log-level", default="info", choices=["critical", "error", "warning", "info", "debug"])
 

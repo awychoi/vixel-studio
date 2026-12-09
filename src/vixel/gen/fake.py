@@ -20,6 +20,7 @@ import logging
 import random
 import re
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -60,6 +61,7 @@ class FakeBackend:
 
             chunks: list[str] = []
             json_hits = 0
+            json_objects = 0
             for line in raw.splitlines():
                 line = line.strip()
                 if not line:
@@ -70,12 +72,20 @@ class FakeBackend:
                     continue
                 if not isinstance(item, dict):
                     continue
-                delta = item.get("d", item.get("text"))
+                json_objects += 1
+                delta = item.get("d")
+                if not isinstance(delta, str):
+                    delta = item.get("text")
                 if isinstance(delta, str):
                     json_hits += 1
                     chunks.append(delta)
 
             if json_hits == 0:
+                if json_objects:
+                    # The file is JSONL, but has no usable delta: replaying the
+                    # raw JSON as SVG text would be nonsense.
+                    self._error = f"trace has no text deltas: {self.trace_path}"
+                    raise BackendUnavailable(self._error)
                 # No JSON anywhere: accept the file as one raw string.
                 text = raw.strip()
                 if text:
@@ -130,6 +140,12 @@ class FakeBackend:
         rng = random.Random(_JITTER_SEED)
         first = True
         emitted = 0
+        # Absolute schedule instead of sleeping ``delay`` per chunk: an
+        # Event.wait(1/180) costs ~2.6 ms of timer overhead on macOS, which
+        # made the documented rate silently unreachable (1688 chunks took
+        # ~14 s at 180 Hz instead of ~9 s). Aim each wake at a fixed deadline
+        # and never build up a backlog.
+        next_at = time.monotonic()
         for delta in self._chunks:
             if emitted >= budget:
                 return
@@ -139,8 +155,14 @@ class FakeBackend:
                 pause = delay
                 if self.jitter:
                     pause = max(0.0, delay * (1.0 + rng.uniform(-self.jitter, self.jitter)))
-                if pause > 0 and cancel.wait(pause):
-                    return
+                next_at += pause
+                wait = next_at - time.monotonic()
+                if wait > 0:
+                    if cancel.wait(wait):
+                        return
+                else:
+                    # The consumer is behind; do not try to replay a burst.
+                    next_at = time.monotonic()
             yield GenChunk(text=delta, tokens=1, first=first)
             first = False
             emitted += 1

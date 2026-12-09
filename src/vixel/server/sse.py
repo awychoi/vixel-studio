@@ -14,6 +14,8 @@ import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
+from starlette.responses import StreamingResponse
+
 from ..events import HEARTBEAT, encode_sse, make_event
 
 logger = logging.getLogger(__name__)
@@ -112,6 +114,28 @@ async def job_stream(request: Any, service: Any, handle: Any) -> AsyncIterator[s
     finally:
         if not finished:
             await _cancel_job(service, job_id)
+
+
+class JobStreamingResponse(StreamingResponse):
+    """SSE response that always releases the job slot.
+
+    ``job_stream`` can only clean up after its first iteration. Starlette may
+    tear a streaming response down without ever closing the body iterator
+    (a disconnect before the response is dispatched, an ASGI server that
+    reports disconnects by raising from ``send``, any unexpected mid-stream
+    failure), which would otherwise leave the single job slot claimed forever.
+    """
+
+    def __init__(self, content: Any, *, service: Any, job_id: str, **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._service = service
+        self._job_id = job_id
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await _cancel_job(self._service, self._job_id)
 
 
 def parse_sse(text: str) -> list[dict[str, Any]]:

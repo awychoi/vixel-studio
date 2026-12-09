@@ -6,11 +6,16 @@ Library layout (gitignored):
     library/<id>/source.png
     library/<id>/meta.json
     library/<id>/trace.jsonl   # one {"d": "<token delta>"} per line, for replay tests
+
+Entries are published by writing a hidden staging directory and renaming it into
+place, so a reader (and a crashed process) never sees a half-written entry.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import shutil
 import time
@@ -20,6 +25,10 @@ from pathlib import Path
 from typing import Any
 
 ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
+
+#: Prefix for in-progress writes. Deliberately does not match :data:`ID_RE`, so
+#: ``list``/``count`` never publish a partially written directory.
+STAGING_PREFIX = ".staging-"
 
 
 @dataclass
@@ -39,6 +48,17 @@ class JobSnapshot:
         return asdict(self)
 
 
+def _as_created(value: Any, fallback: float) -> float:
+    """Coerce a meta ``created`` value to a finite float for ordering."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return fallback
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+    return number if math.isfinite(number) else fallback
+
+
 class Library:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
@@ -48,12 +68,34 @@ class Library:
         return uuid.uuid4().hex[:12]
 
     def _dir(self, library_id: str) -> Path:
+        """Resolve a library id to its directory, refusing symlinks/escapes."""
         if not ID_RE.match(library_id):
             raise ValueError("invalid library id")
-        path = (self.root / library_id).resolve()
-        if self.root.resolve() not in path.parents:
+        raw = self.root / library_id
+        # An entry is a real directory we created; a symlink is never an entry
+        # (and could otherwise point outside the library).
+        if raw.is_symlink():
+            raise ValueError("invalid library id")
+        path = raw.resolve()
+        root = self.root.resolve()
+        if path == root or root not in path.parents:
             raise ValueError("invalid library id")
         return path
+
+    @staticmethod
+    def _file(directory: Path, name: str) -> Path | None:
+        """A regular file inside ``directory``, resolving but never escaping it."""
+        path = directory / name
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return None
+        if directory not in resolved.parents:
+            return None
+        try:
+            return resolved if resolved.is_file() else None
+        except OSError:
+            return None
 
     def save(
         self,
@@ -65,19 +107,27 @@ class Library:
         trace: list[dict[str, Any]] | None = None,
     ) -> str:
         d = self._dir(library_id)
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "svg.svg").write_text(svg, encoding="utf-8")
-        if source_png:
-            (d / "source.png").write_bytes(source_png)
-        payload = dict(meta)
-        payload.setdefault("id", library_id)
-        payload.setdefault("created", time.time())
-        payload["bytes"] = len(svg.encode("utf-8"))
-        (d / "meta.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        if trace:
-            with (d / "trace.jsonl").open("w", encoding="utf-8") as fh:
-                for item in trace:
-                    fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+        staging = self.root / f"{STAGING_PREFIX}{library_id}-{uuid.uuid4().hex[:8]}"
+        try:
+            staging.mkdir(parents=False, exist_ok=False)
+            (staging / "svg.svg").write_text(svg, encoding="utf-8")
+            if source_png:
+                (staging / "source.png").write_bytes(source_png)
+            payload = dict(meta)
+            payload.setdefault("id", library_id)
+            payload.setdefault("created", time.time())
+            payload["bytes"] = len(svg.encode("utf-8"))
+            (staging / "meta.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            if trace:
+                with (staging / "trace.jsonl").open("w", encoding="utf-8") as fh:
+                    for item in trace:
+                        fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+            # Publish the whole entry at once. Readers either see the previous
+            # state (normally: nothing) or the complete directory.
+            os.replace(staging, d)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
         return library_id
 
     def get(self, library_id: str) -> dict[str, Any] | None:
@@ -85,44 +135,68 @@ class Library:
             d = self._dir(library_id)
         except ValueError:
             return None
-        meta_path = d / "meta.json"
-        if not meta_path.is_file() or not (d / "svg.svg").is_file():
+        meta_path = self._file(d, "meta.json")
+        if meta_path is None or self._file(d, "svg.svg") is None:
             return None
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
+            # ValueError covers JSONDecodeError and invalid UTF-8: a corrupt
+            # meta must make the entry invisible, never break the whole list.
             return None
-        meta["has_source"] = (d / "source.png").is_file()
+        if not isinstance(meta, dict):
+            return None
+
+        source_path = self.source_path(library_id)
+        meta["id"] = library_id
+        meta["created"] = _as_created(meta.get("created"), self._fallback_created(d))
+        meta["has_source"] = source_path is not None
         meta["url_svg"] = f"/api/library/{library_id}/svg"
         meta["url_source"] = f"/api/library/{library_id}/source"
+        # Documented in CONTRACT.md §5 as ``svg`` / ``source``.
+        meta["svg"] = meta["url_svg"]
+        meta["source"] = meta["url_source"] if meta["has_source"] else None
         return meta
+
+    @staticmethod
+    def _fallback_created(directory: Path) -> float:
+        try:
+            return float(directory.stat().st_mtime)
+        except OSError:
+            return 0.0
 
     def list(self, limit: int = 60) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         if not self.root.is_dir():
             return items
-        for child in self.root.iterdir():
+        try:
+            children = list(self.root.iterdir())
+        except OSError:  # pragma: no cover - unreadable library directory
+            return items
+        for child in children:
             if not child.is_dir() or not ID_RE.match(child.name):
                 continue
             meta = self.get(child.name)
             if meta:
                 items.append(meta)
-        items.sort(key=lambda m: m.get("created", 0), reverse=True)
+        items.sort(key=lambda m: (m["created"], m["id"]), reverse=True)
+        if limit <= 0:
+            return []
         return items[:limit]
 
     def svg_path(self, library_id: str) -> Path | None:
         try:
-            p = self._dir(library_id) / "svg.svg"
+            d = self._dir(library_id)
         except ValueError:
             return None
-        return p if p.is_file() else None
+        return self._file(d, "svg.svg")
 
     def source_path(self, library_id: str) -> Path | None:
         try:
-            p = self._dir(library_id) / "source.png"
+            d = self._dir(library_id)
         except ValueError:
             return None
-        return p if p.is_file() else None
+        return self._file(d, "source.png")
 
     def delete(self, library_id: str) -> bool:
         try:
@@ -132,9 +206,22 @@ class Library:
         if not d.is_dir():
             return False
         shutil.rmtree(d, ignore_errors=True)
-        return True
+        # rmtree(ignore_errors=True) hides permission failures; only report
+        # success when the entry is actually gone.
+        return not d.exists()
 
     def count(self) -> int:
+        """Number of entries that ``list`` would return (never includes junk)."""
         if not self.root.is_dir():
             return 0
-        return sum(1 for c in self.root.iterdir() if c.is_dir() and ID_RE.match(c.name))
+        try:
+            children = list(self.root.iterdir())
+        except OSError:  # pragma: no cover - unreadable library directory
+            return 0
+        total = 0
+        for child in children:
+            if not child.is_dir() or not ID_RE.match(child.name):
+                continue
+            if self.get(child.name) is not None:
+                total += 1
+        return total

@@ -231,7 +231,8 @@ function backendLabelFromName(name) {
 
 function syncEmptyState() {
   const hasArt = Boolean(state.finalSvg) || state.stats.elements > 0;
-  dom.emptyState.hidden = state.running || hasArt;
+  const hasSource = Boolean(state.image) || state.underlayWanted;
+  dom.emptyState.hidden = state.running || hasArt || hasSource;
 }
 
 function syncCanvasDot() {
@@ -420,9 +421,9 @@ function renderHealthNotice(real) {
   }
   if (!real) {
     showNotice([
-      'MLX model not loaded. Run ',
-      { code: 'uv run vixel fetch-model' },
-      ' then restart. The demo runs without the model.',
+      'Demo engine active — the bundled trace needs no model. To trace your own images, run ',
+      { code: 'uv run vixel serve' },
+      ' with MLX installed.',
     ]);
     return;
   }
@@ -478,7 +479,7 @@ function applyHealth(health) {
     if (state.externalBusy) {
       dom.modelStatus.textContent = 'busy · another trace';
     } else if (!real) {
-      dom.modelStatus.textContent = 'no model loaded';
+      dom.modelStatus.textContent = 'demo engine · no model needed';
     } else if (!modelState || ['ready', 'loaded', 'ok', 'running'].includes(modelState)) {
       dom.modelStatus.textContent = 'model ready';
     } else if (modelState === 'error' || modelState === 'failed' || modelState === 'unavailable') {
@@ -574,7 +575,7 @@ function updateControls() {
   if (running) reason = 'A trace is in progress';
   else if (!state.online) reason = 'Start the studio server to trace';
   else if (!hasImage) reason = 'Choose an image first';
-  else if (!isRealHealth(state.health)) reason = 'MLX model not loaded — use the demo';
+  else if (!isRealHealth(state.health)) reason = 'Demo engine — use the Demo button, or start the MLX model';
   else if (!state.modelReady) reason = 'The MLX model is not ready yet';
   else if (state.externalBusy) reason = 'Another trace is running';
   dom.traceBtn.title = reason;
@@ -733,6 +734,7 @@ function updateFileUI() {
   const demoSource = !fileSource && state.demoPreview ? state.demoPreview : null;
   const source = fileSource || demoSource;
   const has = Boolean(source);
+  syncEmptyState();
 
   dom.dropzone.classList.toggle('has-file', has);
   dom.dropzone.classList.toggle('is-demo', Boolean(demoSource));
@@ -812,7 +814,7 @@ function clearOutput() {
   renderWarnings();
   prepareFreshCanvas();
 
-  dom.emptyState.hidden = false;
+  syncEmptyState();
   dom.stage.classList.remove('is-running', 'is-complete');
   dom.stage.setAttribute('aria-busy', 'false');
   dom.paper.classList.remove('is-streaming');
@@ -944,16 +946,9 @@ function serializeStage() {
 /* Stats, code pane, timeline                                          */
 /* ------------------------------------------------------------------ */
 
-function formatTtft(value) {
-  if (value === null || value === undefined || !Number.isFinite(Number(value))) return '—';
-  const seconds = Math.max(0, Number(value));
-  if (seconds < 0.01) return '<0.01s';
-  return fmt.duration(seconds);
-}
-
 function updateStatsUI() {
   const stats = state.stats;
-  dom.statTtft.textContent = formatTtft(stats.ttft);
+  dom.statTtft.textContent = fmt.ttft(stats.ttft);
   dom.statTps.textContent =
     stats.tps > 0
       ? stats.tps < 10
@@ -1369,7 +1364,7 @@ async function startJob({ demo = false } = {}) {
   if (demo) {
     // Fetch the bundled demo input in parallel with the job. Progressive
     // enhancement: demo tracing works even if this preview is missing.
-    prepareDemoVisuals();
+    prepareDemoVisuals().catch(() => {});
   }
 
   const form = new FormData();
@@ -1797,7 +1792,9 @@ function finalizeRun() {
 
   if (type !== 'done') {
     if (state.image && state.image.url) showUnderlay(state.image.url);
-    else if (state.demo && state.demoSourceUrl) showUnderlay(state.demoSourceUrl);
+    else if (state.demo && state.demoSourceUrl && state.outputResetForRun) {
+      showUnderlay(state.demoSourceUrl);
+    }
   }
 
   updateStatsUI();

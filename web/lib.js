@@ -188,6 +188,16 @@ export const fmt = {
     return `${Math.floor(whole / 3600)}h ${String(Math.floor((whole % 3600) / 60)).padStart(2, '0')}m`;
   },
 
+  /**
+   * Time-to-first-token tile. "—" until a job has a measurement; anything
+   * below 10 ms is reported as "<0.01s" rather than a misleading "0.00s".
+   */
+  ttft(value) {
+    const n = finiteNumber(value);
+    if (n === null || n < 0) return '—';
+    return n < 0.01 ? '<0.01s' : fmt.duration(n);
+  },
+
   /** Stopwatch style for the canvas overlay: 0:04.2 / 1:02:03. */
   clock(value) {
     const s = finiteNumber(value);

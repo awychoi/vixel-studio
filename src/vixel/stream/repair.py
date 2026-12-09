@@ -19,7 +19,7 @@ from .sanitize import (
     normalize_attr_name,
     valid_viewbox,
 )
-from .scanner import escape_bare_ampersands
+from .scanner import decode_entities, escape_bare_ampersands, strip_invalid_xml_chars
 
 _ROOT_RE = re.compile(r"<svg(?=[\s/>])", re.IGNORECASE)
 _VERBATIM_BLOCKS_RE = re.compile(r"<!\[CDATA\[.*?\]\]>|<!--.*?-->", re.DOTALL)
@@ -27,6 +27,8 @@ _NAME_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:.-"
 )
 _QUOTES = "\"'"
+_XML_NAME_RE = re.compile(r"^[A-Za-z_:][A-Za-z0-9_:.\-]*$")
+_XML_PREFIXES = frozenset({"xml", "xmlns", "xlink"})
 
 
 @dataclass
@@ -49,24 +51,72 @@ class _RawAttr:
 
 
 def _is_name_start(char: str) -> bool:
-    return char.isalpha() or char in "_:"
+    # ASCII-only on purpose: a non-ASCII "letter" can be an invalid XML name
+    # character, and treating it as markup would poison the whole document.
+    return char.isascii() and (char.isalpha() or char in "_:")
 
 
 def _is_name_char(char: str) -> bool:
     return char in _NAME_CHARS
 
 
-def _find_tag_end(text: str, start: int) -> int | None:
-    """Find the ``>`` that ends a start/end tag, ignoring quoted values."""
+def _scan_start_tag(text: str, start: int) -> int | None:
+    """Return the index of the ``>`` ending a recognisable start tag, else None.
+
+    Deliberately strict: an unquoted ``<`` inside what looks like a tag means
+    the construct is prose (``a <b</text>``), not markup, so the tag is rejected
+    and the caller will escape the ``<`` as text.
+    """
+    length = len(text)
+    index = start + 1
+    if index >= length or not _is_name_start(text[index]):
+        return None
+    index += 1
+    while index < length and _is_name_char(text[index]):
+        index += 1
+    name = text[start + 1 : index]
+    if not _XML_NAME_RE.fullmatch(name):
+        return None
+    if index < length and text[index] not in " \t\r\n/>":
+        return None
     quote: str | None = None
-    index = start
-    while index < len(text):
+    while index < length:
         char = text[index]
         if quote is not None:
             if char == quote:
                 quote = None
         elif char in _QUOTES:
             quote = char
+        elif char == "<":
+            return None
+        elif char == ">":
+            return index
+        index += 1
+    return None
+
+
+def _scan_end_tag(text: str, start: int) -> int | None:
+    """Return the index of the ``>`` ending a recognisable end tag, else None."""
+    length = len(text)
+    index = start + 2
+    if index >= length or not _is_name_start(text[index]):
+        return None
+    index += 1
+    while index < length and _is_name_char(text[index]):
+        index += 1
+    name = text[start + 2 : index]
+    if not _XML_NAME_RE.fullmatch(name):
+        return None
+    quote: str | None = None
+    while index < length:
+        char = text[index]
+        if quote is not None:
+            if char == quote:
+                quote = None
+        elif char in _QUOTES:
+            quote = char
+        elif char == "<":
+            return None
         elif char == ">":
             return index
         index += 1
@@ -162,9 +212,12 @@ def _scan_markup(text: str) -> tuple[list[_Markup], int]:
             break
         following = text[index + 1]
         if following == "/":
-            end = _find_tag_end(text, index + 2)
+            end = _scan_end_tag(text, index)
             if end is None:
-                break
+                # Not a real end tag (prose or truncated): keep scanning after
+                # the '<' so a later real tag is still found.
+                index += 1
+                continue
             tag_text = text[index : end + 1]
             index = end + 1
             tags.append(
@@ -173,9 +226,10 @@ def _scan_markup(text: str) -> tuple[list[_Markup], int]:
             last_end = index
             continue
         if _is_name_start(following):
-            end = _find_tag_end(text, index + 1)
+            end = _scan_start_tag(text, index)
             if end is None:
-                break
+                index += 1
+                continue
             tag_text = text[index : end + 1]
             index = end + 1
             body = tag_text[:-1].rstrip()
@@ -314,22 +368,45 @@ def _dedupe_attrs(tag: str) -> str:
     return new_tag
 
 
+def _keep_attribute_name(name: str) -> bool:
+    """True for an XML-safe attribute name with no prefix or a known prefix.
+
+    Unknown prefixes (``inkscape:``, ``evil:``) would make the document fail to
+    parse as "unbound prefix"; they are dropped (the sanitizer drops all
+    namespaced attributes except internal xlink references anyway).
+    """
+    if not _XML_NAME_RE.fullmatch(name):
+        return False
+    if ":" not in name:
+        return True
+    prefix, _, tail = name.partition(":")
+    return bool(tail) and prefix.lower() in _XML_PREFIXES
+
+
 def _normalise_start_tag(tag: str) -> str:
-    attrs = _parse_attrs(tag)
-    if not attrs:
+    """Rebuild a start tag with quoted/escaped values and deduped attributes.
+
+    Raw model output happily emits unquoted/boolean attributes and stray
+    quotes, none of which are well-formed XML.  Re-emitting every attribute as
+    ``name="value"`` (entity-decoded then escaped) makes the tag parseable
+    without changing its meaning.  Later duplicates win, matching XML/HTML
+    practice for the broken input we accept.
+    """
+    name = _start_tag_name(tag)
+    if not _XML_NAME_RE.fullmatch(name or ""):
         return tag
-    parts: list[str] = []
-    last = 0
-    for attr in attrs:
+    chosen: dict[str, tuple[str, str]] = {}
+    for attr in _parse_attrs(tag):
+        if not _keep_attribute_name(attr.name):
+            continue
         canonical = normalize_attr_name(attr.name)
-        if canonical != attr.name:
-            parts.append(tag[last : attr.name_start])
-            parts.append(canonical)
-            last = attr.name_end
-    if parts:
-        parts.append(tag[last:])
-        tag = "".join(parts)
-    return _dedupe_attrs(tag)
+        chosen[canonical.lower()] = (canonical, attr.value)
+    self_closing = tag[:-1].rstrip().endswith("/")
+    pieces = ["<", name]
+    for canonical, raw_value in chosen.values():
+        pieces.append(f' {canonical}="{_escape_attr_value(decode_entities(raw_value))}"')
+    pieces.append("/>" if self_closing else ">")
+    return "".join(pieces)
 
 
 def _normalise_attr_names(doc: str) -> str:
@@ -343,6 +420,49 @@ def _normalise_attr_names(doc: str) -> str:
         parts.append(_normalise_start_tag(doc[tag.start : tag.end]))
         last = tag.end
     parts.append(doc[last:])
+    return "".join(parts)
+
+
+def _strip_illegal_markup(doc: str) -> str:
+    """Remove comments, processing instructions and declarations.
+
+    None of them paint anything, and leaving them in creates parse hazards:
+    ``--`` inside a comment is invalid XML, a ``DOCTYPE``/``ENTITY`` declaration
+    inside the fragment is an expansion/XXE risk, and an ``xml-stylesheet`` PI
+    could pull in a remote stylesheet when the file is opened directly.
+    CDATA is kept because it is real text content.
+    """
+    tags, _ = _scan_markup(doc)
+    parts: list[str] = []
+    last = 0
+    for tag in tags:
+        if tag.kind not in ("comment", "pi", "decl"):
+            continue
+        parts.append(doc[last : tag.start])
+        last = tag.end
+    parts.append(doc[last:])
+    return "".join(parts)
+
+
+def _escape_text_gap(text: str) -> str:
+    return text.replace("<", "&lt;").replace("]]>", "]]&gt;")
+
+
+def _escape_stray_lt(doc: str) -> str:
+    """Escape ``<`` and ``]]>`` outside recognised markup spans.
+
+    A model writing ``5 < 3`` or ``a <b`` produces character data that is not
+    well-formed XML; escaping it keeps the rest of the drawing recoverable.
+    CDATA/comments/tags are protected by their spans.
+    """
+    tags, _ = _scan_markup(doc)
+    parts: list[str] = []
+    last = 0
+    for tag in tags:
+        parts.append(_escape_text_gap(doc[last : tag.start]))
+        parts.append(doc[tag.start : tag.end])
+        last = tag.end
+    parts.append(_escape_text_gap(doc[last:]))
     return "".join(parts)
 
 
@@ -466,15 +586,18 @@ def _dedupe(messages: list[str]) -> list[str]:
 
 def _coerce_text(raw: object) -> str:
     if isinstance(raw, str):
-        return raw
-    if isinstance(raw, (bytes, bytearray)):
-        return bytes(raw).decode("utf-8", "replace")
-    if raw is None:
+        text = raw
+    elif isinstance(raw, (bytes, bytearray)):
+        text = bytes(raw).decode("utf-8", "replace")
+    elif raw is None:
         return ""
-    try:
-        return str(raw)
-    except Exception:  # pragma: no cover - exotic __str__
-        return ""
+    else:
+        try:
+            text = str(raw)
+        except Exception:  # pragma: no cover - exotic __str__
+            return ""
+    # A single NUL/control character would make the whole document unparseable.
+    return strip_invalid_xml_chars(text)
 
 
 def repair_svg(raw: str) -> tuple[str, list[str]]:
@@ -498,6 +621,7 @@ def repair_svg(raw: str) -> tuple[str, list[str]]:
         if status == "truncated":
             warnings.append("no closing </svg>; repaired truncated document")
 
+        doc = _strip_illegal_markup(doc)
         doc = _normalise_attr_names(doc)
 
         existing_xmlns = _get_root_attr(doc, "xmlns")
@@ -518,6 +642,7 @@ def repair_svg(raw: str) -> tuple[str, list[str]]:
             doc = _set_root_attr(doc, "viewBox", derived)
             warnings.append(f"viewBox missing or invalid; set to {derived}")
 
+        doc = _escape_stray_lt(doc)
         doc = _escape_stray_ampersands(doc)
 
         doc, closed_count, removed_count = _balance_tags(doc)

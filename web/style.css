@@ -628,6 +628,16 @@ button {
   background: rgba(16, 19, 24, .72);
 }
 
+.dropzone.is-demo {
+  border-color: rgba(232, 180, 90, .24);
+  background:
+    linear-gradient(180deg, rgba(27, 25, 21, .62), rgba(15, 17, 20, .6));
+}
+
+.dropzone.is-demo .dz-replace {
+  color: var(--amber);
+}
+
 .dz-face {
   width: 100%;
 }

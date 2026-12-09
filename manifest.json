@@ -11,8 +11,12 @@
   "model": {
     "repo": "Xylolabs/Unlimited-SVG-MLX-8bit",
     "revision": null,
-    "dtype": "bfloat16",
-    "bits": 8,
+    "compute_dtype": "bfloat16",
+    "quantization": {
+      "mode": "affine",
+      "bits": 8,
+      "group_size": 64
+    },
     "params": 3336106240,
     "vision_tokens": 1024,
     "canvas": 2048,
@@ -21,7 +25,12 @@
   "runtime": {
     "python": ">=3.11",
     "mlx_vlm": ">=0.8.4,<0.9",
-    "mlx": null
+    "mlx": ">=0.32.4",
+    "tested_with": {
+      "mlx": "0.32.5",
+      "mlx_vlm": "0.8.4",
+      "python": "3.11.2"
+    }
   },
   "files": {}
 }

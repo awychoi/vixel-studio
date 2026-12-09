@@ -60,7 +60,7 @@ _ENTITY_RE = re.compile(
 )
 _BARE_AMP_RE = re.compile(r"&")
 _SAFE_ENTITY_TAIL_RE = re.compile(
-    r"(?:amp|lt|gt|quot|apos|#[0-9]{1,7}|#x[0-9a-fA-F]{1,6});"
+    r"(?:(amp|lt|gt|quot|apos);|#([0-9]{1,7});|#x([0-9a-fA-F]{1,6});)"
 )
 
 
@@ -103,18 +103,38 @@ def decode_entities(text: str) -> str:
 def escape_bare_ampersands(text: str) -> str:
     """Escape ``&`` characters that do not already start a legal XML entity.
 
-    Only the five XML names and numeric references are treated as legal; this
-    keeps repaired output parseable even when the model emits ``&nbsp;``.
+    Only the five XML names and *character-valid* numeric references are treated
+    as legal; this keeps repaired output parseable even when the model emits
+    ``&nbsp;`` or an invalid reference such as ``&#0;``/``&#xD800;``.
     """
     if not isinstance(text, str) or "&" not in text:
         return text
 
     def replace(match: re.Match[str]) -> str:
-        if _SAFE_ENTITY_TAIL_RE.match(text, match.end()):
+        tail = _SAFE_ENTITY_TAIL_RE.match(text, match.end())
+        if tail is None:
+            return "&amp;"
+        named, decimal, hexadecimal = tail.groups()
+        if named is not None:
             return "&"
-        return "&amp;"
+        try:
+            codepoint = int(hexadecimal, 16) if hexadecimal is not None else int(decimal)
+        except (TypeError, ValueError):
+            return "&amp;"
+        return "&" if _valid_xml_char(codepoint) else "&amp;"
 
     return _BARE_AMP_RE.sub(replace, text)
+
+
+def strip_invalid_xml_chars(text: str) -> str:
+    """Remove characters that cannot appear in a well-formed XML 1.0 document.
+
+    Model output occasionally contains NUL or other C0 control characters; a
+    single one would otherwise make the entire repaired document unparseable.
+    """
+    if not isinstance(text, str):
+        return ""
+    return "".join(char for char in text if _valid_xml_char(ord(char)))
 
 
 def _is_name_start(char: str) -> bool:
@@ -167,6 +187,8 @@ _GROWTH_ELEMENTS = frozenset(_GROWTH_ATTRS)
 
 _WHITESPACE = " \t\r\n\f"
 _QUOTES = "\"'"
+_MAX_ATTRS_PER_TAG = 256
+_MAX_WARNINGS = 100
 
 
 @dataclass
@@ -196,6 +218,7 @@ class SvgScanner:
         self._node_count = 0
         self._bytes_seen = 0
         self._warnings: list[str] = []
+        self._warning_set: set[str] = set()
         self._out: list[Op] = []
 
         self._frames: list[_Frame] = []
@@ -208,6 +231,12 @@ class SvgScanner:
 
         # current text run, flushed at the next real markup boundary
         self._text_buf: list[str] = []
+        # CSS inside an open <style> element. It is buffered until the element
+        # closes and scrubbed as one string: a dropped child tag (which emits no
+        # op) would otherwise concatenate separately-scrubbed runs in the live
+        # DOM, reconstructing ``@import url(//…)`` or ``url(//…)`` across the
+        # gap. Sanitizing the logical textContent is the only split-safe unit.
+        self._style_buf: list[str] | None = None
 
         # special-token buffers
         self._bang_buf = ""
@@ -291,8 +320,10 @@ class SvgScanner:
     # -- warnings / node budget --------------------------------------------
 
     def _warn(self, message: str) -> None:
-        if message not in self._warnings:
-            self._warnings.append(message)
+        if message in self._warning_set or len(self._warnings) >= _MAX_WARNINGS:
+            return
+        self._warning_set.add(message)
+        self._warnings.append(message)
 
     def _limit(self, message: str) -> None:
         if self._stopped:
@@ -464,7 +495,10 @@ class SvgScanner:
         if top in _TEXT_CONTAINERS:
             value = decode_entities(raw)
         elif top == "style":
-            value = strip_css(decode_entities(raw))
+            # Buffer; scrubbed as one unit when the element closes.
+            if self._style_buf is not None:
+                self._style_buf.append(decode_entities(raw))
+            return
         else:
             return
         if value:
@@ -479,9 +513,29 @@ class SvgScanner:
         if top in _TEXT_CONTAINERS:
             value = content
         elif top == "style":
-            value = strip_css(content)
+            if self._style_buf is not None:
+                self._style_buf.append(content)
+            return
         else:
             return
+        if value:
+            self._emit(op.text(value))
+
+    def _flush_style_text(self) -> None:
+        """Scrub and emit the buffered CSS of a closing ``<style>`` element.
+
+        The buffer is the logical textContent of the element: text runs split
+        only by dropped child elements are concatenated *before* the policy is
+        applied, so a payload cannot reconstruct ``@import``/``url(//…)`` from
+        individually clean fragments.
+        """
+        buffer = self._style_buf
+        if buffer is None:
+            return
+        self._style_buf = None
+        if not buffer:
+            return
+        value = strip_css("".join(buffer))
         if value:
             self._emit(op.text(value))
 
@@ -499,6 +553,7 @@ class SvgScanner:
         self._attr_name = ""
         self._attr_value = []
         self._attr_quote = ""
+        self._tag_attr_count = 0
         self._state = _TAG
 
     def _reset_tag(self) -> None:
@@ -513,6 +568,7 @@ class SvgScanner:
         self._attr_name = ""
         self._attr_value = []
         self._attr_quote = ""
+        self._tag_attr_count = 0
 
     def _tag_char(self, char: str) -> None:
         if self._tag_kind == "end":
@@ -679,6 +735,14 @@ class SvgScanner:
             self._tag_role = "ignore"
             self._tag_dropped = True
             return
+        if any(frame.name == "style" for frame in self._frames):
+            # A child element inside <style> is invalid; worse, its text would
+            # become part of the CSSOM textContent.  Drop the whole child so no
+            # unscanned text can end up inside the style element.
+            self._tag_role = "ignore"
+            self._tag_dropped = True
+            self._warn("dropped element inside <style>")
+            return
         canon = canonical_element(raw_name)
         dropped = should_drop_element(raw_name)
         if canon is None or dropped:
@@ -707,6 +771,10 @@ class SvgScanner:
         self._attr_value = []
         self._attr_quote = ""
         if not name or self._stopped or self._tag_kind != "start":
+            return
+        self._tag_attr_count += 1
+        if self._tag_attr_count > _MAX_ATTRS_PER_TAG:
+            self._warn(f"more than {_MAX_ATTRS_PER_TAG} attributes on one element; extras ignored")
             return
         if self._drop_stack or self._tag_dropped or self._tag_role == "ignore":
             return
@@ -752,6 +820,9 @@ class SvgScanner:
         else:
             prefix, segments, _complete = points_prefix_info(decoded_value)
         if not prefix or prefix == frame.last_grow:
+            return
+        if not prefix.startswith(frame.last_grow):
+            # Trimmed prefixes must only ever grow; never regress the live paint.
             return
         new_chars = len(prefix) - len(frame.last_grow)
         new_segments = segments - frame.last_segments
@@ -828,6 +899,8 @@ class SvgScanner:
             if self._new_node():
                 self._emit(op.open_(canon, dict(self._attrs)))
                 self._frames.append(_Frame(canon))
+                if canon.lower() == "style":
+                    self._style_buf = []
         self._end_tag_state()
 
     def _emit_final_growth(self, frame: _Frame) -> None:
@@ -866,6 +939,8 @@ class SvgScanner:
         if top.name.lower() != name.lower():
             self._warn(f"unexpected end tag </{name}> ignored")
             return
+        if top.name.lower() == "style":
+            self._flush_style_text()
         self._emit(op.close(top.name))
         self._frames.pop()
         if top.name == "svg" and not self._frames:
@@ -891,6 +966,7 @@ class SvgScanner:
             self._state = self._next_state()
         if not self._stopped and self._root_started and not self._root_closed:
             self._flush_text()
+        self._flush_style_text()
         self._finalize_active_growth()
 
         if self._root_started and not self._root_closed:
@@ -913,6 +989,7 @@ __all__ = [
     "SvgScanner",
     "decode_entities",
     "escape_bare_ampersands",
+    "strip_invalid_xml_chars",
     "trim_path_prefix",
     "trim_points_prefix",
 ]

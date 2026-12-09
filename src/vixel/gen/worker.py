@@ -24,7 +24,7 @@ import queue
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from ..config import Settings
@@ -43,6 +43,7 @@ FLUSH_OPS = 256
 PROGRESS_INTERVAL = 0.25
 MAX_SNAPSHOTS = 20
 ERROR_MESSAGE_LIMIT = 400
+STOP_JOIN_TIMEOUT = 3.0
 
 
 @dataclass
@@ -92,6 +93,17 @@ def _short_error(exc: BaseException) -> str:
     return message
 
 
+def _copy_snapshot(snapshot: JobSnapshot) -> JobSnapshot:
+    """Return a consistent copy of a snapshot the worker may still be updating."""
+    return replace(
+        snapshot,
+        params=dict(snapshot.params),
+        stats=dict(snapshot.stats),
+        warnings=list(snapshot.warnings),
+        error=dict(snapshot.error) if snapshot.error is not None else None,
+    )
+
+
 class GeneratorService:
     """Single-slot generation service backed by a real backend plus a demo."""
 
@@ -110,6 +122,7 @@ class GeneratorService:
         self._slot = threading.Lock()
         self._active: JobHandle | None = None
         self._active_id: str | None = None
+        self._active_snapshot: JobSnapshot | None = None
         self._worker: threading.Thread | None = None
         self._commands: queue.Queue = queue.Queue()
         self._jobs: collections.OrderedDict[str, JobSnapshot] = collections.OrderedDict()
@@ -117,6 +130,7 @@ class GeneratorService:
         self._model_state = "loading"
         self._model_detail: str | None = None
         self._started = False
+        self._stopping = False
         self._t0 = time.monotonic()
 
     # ------------------------------------------------------------ lifecycle
@@ -128,9 +142,12 @@ class GeneratorService:
         evaluated on another ("There is no Stream(gpu, N) in current thread").
         One long-lived thread therefore owns the model *and* every decode.
         """
-        if self._started:
-            return
-        self._started = True
+        with self._slot:
+            if self._started:
+                if self._stopping:
+                    raise RuntimeError("the generation service has been stopped")
+                return  # a second start() must not spawn a second worker
+            self._started = True
         self._t0 = time.monotonic()
 
         # Demo must work even when MLX is missing or broken, so load it first
@@ -174,17 +191,49 @@ class GeneratorService:
     async def stop(self) -> None:
         """Cancel the active job, ask the worker to exit and wait briefly."""
         with self._slot:
+            # Set before releasing the lock: start_job() checks this under the
+            # same lock, so a job can no longer slip in after the exit sentinel.
+            self._stopping = True
             handle = self._active
             worker = self._worker
         if handle is not None:
             handle.cancel_event.set()
-        if worker is None or not worker.is_alive():
+        if worker is None or worker is threading.current_thread() or not worker.is_alive():
+            self._discard_orphan()
             return
         self._commands.put(None)
         try:
-            await asyncio.to_thread(worker.join, 3.0)
+            await asyncio.to_thread(worker.join, STOP_JOIN_TIMEOUT)
         except Exception:  # noqa: BLE001 - shutdown must never raise
             logger.debug("error joining generation worker", exc_info=True)
+        if worker.is_alive():
+            logger.warning(
+                "generation worker did not stop within %.1fs", STOP_JOIN_TIMEOUT
+            )
+            return
+        self._discard_orphan()
+
+    def _discard_orphan(self) -> None:
+        """Release a job whose worker died before it could run or finish."""
+        with self._slot:
+            handle = self._active
+            if handle is None:
+                return
+            snapshot = self._active_snapshot
+            if snapshot is None:
+                snapshot = JobSnapshot(id=handle.id)
+            snapshot.state = JobState.CANCELLED.value
+            self._active = None
+            self._active_id = None
+            self._active_snapshot = None
+            self._jobs[handle.id] = snapshot
+            self._jobs.move_to_end(handle.id)
+            while len(self._jobs) > MAX_SNAPSHOTS:
+                self._jobs.popitem(last=False)
+        try:
+            handle.queue.put_nowait(None)
+        except Exception:  # noqa: BLE001 - queue is only touched from the loop
+            logger.debug("could not close orphaned job queue", exc_info=True)
 
     # --------------------------------------------------------------- status
 
@@ -215,10 +264,20 @@ class GeneratorService:
         source_png: bytes | None,
         demo: bool = False,
     ) -> JobHandle:
-        """Claim the slot and start a worker thread. Must run on the event loop."""
+        """Claim the slot and enqueue a job. Must run on the event loop."""
         loop = asyncio.get_running_loop()
         params = params.normalized()
         backend = self.demo_backend if demo else self.backend
+
+        with self._slot:
+            if not self._started or self._stopping:
+                raise BackendUnavailable(
+                    "the generation service is not running"
+                    if not self._started
+                    else "the generation service is shutting down"
+                )
+            if self._active is not None:
+                raise Busy(self._active.id)
 
         if not backend.ready():
             detail = ""
@@ -237,6 +296,9 @@ class GeneratorService:
             raise BackendUnavailable(message)
 
         with self._slot:
+            # Re-check: stop() may have run while backend.ready() was probed.
+            if self._stopping or not self._started:
+                raise BackendUnavailable("the generation service is shutting down")
             if self._active is not None:
                 raise Busy(self._active.id)
             job_id = uuid.uuid4().hex
@@ -245,14 +307,33 @@ class GeneratorService:
                 queue=asyncio.Queue(),
                 cancel_event=threading.Event(),
             )
+            snapshot = JobSnapshot(
+                id=job_id,
+                state=(JobState.ENCODING if image is not None else JobState.PREFILL).value,
+                backend=backend.id,
+                created=time.time(),
+                params=asdict(params),
+            )
             self._active = handle
             self._active_id = job_id
-            self._commands.put((handle, loop, backend, image, params, source_png, demo))
+            self._active_snapshot = snapshot
+            self._commands.put(
+                (handle, loop, backend, image, params, source_png, demo, snapshot)
+            )
         return handle
 
     def get_job(self, job_id: str) -> JobSnapshot | None:
+        """Return the live or final snapshot for a job, or None if unknown."""
         with self._slot:
-            return self._jobs.get(job_id)
+            snapshot = self._jobs.get(job_id)
+            if snapshot is not None:
+                return snapshot
+            live = self._active_snapshot
+            if live is not None and live.id == job_id:
+                # The worker owns the mutable instance; hand out a copy so a
+                # concurrent GET cannot observe a half-written stats dict.
+                return _copy_snapshot(live)
+            return None
 
     def cancel(self, job_id: str) -> bool:
         with self._slot:
@@ -273,17 +354,11 @@ class GeneratorService:
         params: GenerationParams,
         source_png: bytes | None,
         demo: bool,
+        snapshot: JobSnapshot,
     ) -> None:
         sink = _EventSink(loop, handle)
         started = time.monotonic()
         gen_started = started
-        snapshot = JobSnapshot(
-            id=handle.id,
-            state=(JobState.ENCODING if image is not None else JobState.PREFILL).value,
-            backend=backend.id,
-            created=time.time(),
-            params=asdict(params),
-        )
 
         scanner = SvgScanner()
         deltas: list[str] = []
@@ -297,8 +372,12 @@ class GeneratorService:
         last_flush = started
         last_progress = started
         cancelled = False
+        prefill_emitted = False
+        streaming = False
 
         def note_warnings(items: Any) -> None:
+            if isinstance(items, str):
+                items = [items]
             for message in items or []:
                 if not message:
                     continue
@@ -319,19 +398,29 @@ class GeneratorService:
                 pending_code.clear()
             last_flush = time.monotonic()
 
+        def decode_tps(now: float) -> float:
+            # Decode-only rate: exclude the prefill/vision wait so a 4.8 s TTFT
+            # followed by 21.7 s of decoding is not reported as 123 tok/s.
+            if first_chunk_at is None:
+                return 0.0
+            return round(tokens / max(now - first_chunk_at, 1e-9), 2)
+
         def build_stats(drawable: int = 0) -> dict[str, Any]:
             now = time.monotonic()
             elapsed = max(now - started, 1e-9)
-            generation_elapsed = max(now - gen_started, 1e-9)
             return {
                 "tokens": tokens,
-                "tps": round(tokens / generation_elapsed, 2),
+                "tps": decode_tps(now),
                 "elapsed": round(elapsed, 3),
                 "nodes": scanner.node_count,
                 "ttft": round(first_chunk_at - gen_started, 3) if first_chunk_at else 0.0,
                 "bytes": raw_bytes,
                 "drawable": drawable,
             }
+
+        def enter_state(state: str) -> None:
+            snapshot.state = state
+            sink.emit("state", state=state)
 
         try:
             sink.emit(
@@ -342,16 +431,12 @@ class GeneratorService:
             )
 
             if image is not None:
-                snapshot.state = JobState.ENCODING.value
-                sink.emit("state", state=snapshot.state)
+                enter_state(JobState.ENCODING.value)
 
-            snapshot.state = JobState.PREFILL.value
-            sink.emit("state", state=snapshot.state)
             gen_started = time.monotonic()
             last_flush = gen_started
             last_progress = gen_started
 
-            streaming = False
             iterator = backend.generate(image, params, handle.cancel_event)
             try:
                 for chunk in iterator:
@@ -359,16 +444,35 @@ class GeneratorService:
                     if handle.cancel_event.is_set():
                         cancelled = True
                         break
-                    if not streaming:
-                        snapshot.state = JobState.STREAMING.value
-                        sink.emit("state", state=snapshot.state)
-                        streaming = True
-                    if first_chunk_at is None:
-                        first_chunk_at = now
+
+                    meta = getattr(chunk, "meta", None)
+                    if not isinstance(meta, dict):
+                        meta = {}
+                    # Backends may attach diagnostics/warnings to any chunk.
+                    note_warnings(meta.get("warnings"))
 
                     text = getattr(chunk, "text", "") or ""
                     if not isinstance(text, str):
                         text = str(text)
+                    chunk_tokens = max(0, int(getattr(chunk, "tokens", 1) or 0))
+
+                    if meta.get("phase") == "prefill" and not text and chunk_tokens == 0:
+                        # Zero-token phase marker: the vision encode is done and
+                        # the language-model prefill starts now.
+                        if not prefill_emitted and not streaming:
+                            prefill_emitted = True
+                            enter_state(JobState.PREFILL.value)
+                        continue
+
+                    if not prefill_emitted:
+                        prefill_emitted = True
+                        enter_state(JobState.PREFILL.value)
+                    if not streaming:
+                        streaming = True
+                        enter_state(JobState.STREAMING.value)
+                    if first_chunk_at is None:
+                        first_chunk_at = now
+
                     if text:
                         deltas.append(text)
                         pending_code.append(text)
@@ -377,20 +481,18 @@ class GeneratorService:
                         if ops:
                             pending_ops.extend(ops)
                         note_warnings(scanner.warnings)
-                    tokens += max(0, int(getattr(chunk, "tokens", 1) or 0))
+                    tokens += chunk_tokens
 
                     if len(pending_ops) >= FLUSH_OPS or (now - last_flush) >= FLUSH_INTERVAL:
                         flush()
                     if now - last_progress >= PROGRESS_INTERVAL:
-                        elapsed = now - started
-                        generation_elapsed = max(now - gen_started, 1e-9)
                         sink.emit(
                             "progress",
                             tokens=tokens,
-                            tps=round(tokens / generation_elapsed, 2),
+                            tps=decode_tps(now),
                             nodes=scanner.node_count,
                             bytes=raw_bytes,
-                            elapsed=round(elapsed, 3),
+                            elapsed=round(now - started, 3),
                         )
                         last_progress = now
             finally:
@@ -403,6 +505,13 @@ class GeneratorService:
 
             if handle.cancel_event.is_set():
                 cancelled = True
+
+            if not cancelled and not prefill_emitted:
+                # A backend that never yielded anything still gets a prefill
+                # phase, so the timeline never jumps straight from encoding to
+                # validating.
+                prefill_emitted = True
+                enter_state(JobState.PREFILL.value)
 
             finish_ops = scanner.finish()
             if finish_ops:
@@ -477,6 +586,7 @@ class GeneratorService:
             snapshot.valid = valid
             snapshot.warnings = list(warnings)
 
+            library_id: str | None = None
             try:
                 library_id = self.library.new_id()
                 meta = {
@@ -498,22 +608,17 @@ class GeneratorService:
                     meta=meta,
                     trace=[{"d": delta} for delta in deltas if delta],
                 )
-            except Exception as exc:  # noqa: BLE001 - disk problems are job errors
+            except Exception as exc:  # noqa: BLE001 - keep the finished art
+                # The generation succeeded and the SVG is safe, so a full disk
+                # or a read-only library must not discard a 20k-token result.
+                # Report a warning and still emit done with library_id=null;
+                # the client can download/copy the document. Only a failed
+                # *generation* is a terminal error.
                 logger.exception("could not save job %s to the library", handle.id)
-                message = f"could not save to library: {_short_error(exc)}"
-                snapshot.state = JobState.ERROR.value
-                snapshot.error = {
-                    "code": ErrorCode.INTERNAL.value,
-                    "message": message,
-                    "retryable": False,
-                }
-                sink.emit(
-                    "error",
-                    code=ErrorCode.INTERNAL.value,
-                    message=message,
-                    retryable=False,
+                library_id = None
+                note_warnings(
+                    [f"the SVG could not be saved to the library: {_short_error(exc)}"]
                 )
-                return
 
             snapshot.state = JobState.DONE.value
             snapshot.library_id = library_id
@@ -555,6 +660,8 @@ class GeneratorService:
             if self._active is handle:
                 self._active = None
                 self._active_id = None
+            if self._active_snapshot is not None and self._active_snapshot.id == handle.id:
+                self._active_snapshot = None
             self._jobs[handle.id] = snapshot
             self._jobs.move_to_end(handle.id)
             while len(self._jobs) > MAX_SNAPSHOTS:

@@ -2,7 +2,8 @@
 
 While an LLM streams an attribute we want to paint the largest prefix that is
 already structurally complete.  A partial path is *not* simply the text before
-the last whitespace: the SVG grammar repeats coordinate sets implicitly and a
+the last whitespace: the SVG grammar repeats coordinate sets implicitly, arc
+flags are single ``0``/``1`` characters that may be packed together, and a
 trailing number may be half a segment.
 
 Public API:
@@ -16,9 +17,11 @@ so it can apply rate control without re-parsing.
 
 from __future__ import annotations
 
+import math
 import re
 
-# Command -> number of arguments in one coordinate set.
+# Command -> number of arguments in one coordinate set.  Arc flag arguments are
+# counted as arguments here; :func:`path_prefix_info` parses them specially.
 PATH_ARGS: dict[str, int] = {
     "M": 2,
     "m": 2,
@@ -43,104 +46,115 @@ PATH_ARGS: dict[str, int] = {
 }
 
 _PATH_COMMANDS = frozenset(PATH_ARGS)
+_ARC_FLAG_POSITIONS = frozenset({3, 4})
 _SEPARATORS = " \t\r\n,"
 _NUMBER_RE = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
 
 
-def _lex_path(text: str) -> tuple[list[tuple[bool, str, int, int]], bool]:
-    """Tokenise path data into (is_command, value, start, end) tokens."""
-    tokens: list[tuple[bool, str, int, int]] = []
-    index = 0
+def _skip_separators(text: str, index: int) -> int:
     length = len(text)
-    while index < length:
-        char = text[index]
-        if char in _SEPARATORS:
-            index += 1
-            continue
-        if char in _PATH_COMMANDS:
-            tokens.append((True, char, index, index + 1))
-            index += 1
-            continue
-        match = _NUMBER_RE.match(text, index)
-        if match is None:
-            return tokens, True
-        tokens.append((False, match.group(0), index, match.end()))
-        index = match.end()
-    return tokens, False
+    while index < length and text[index] in _SEPARATORS:
+        index += 1
+    return index
 
 
-def _lex_numbers(text: str) -> tuple[list[tuple[str, int, int]], bool]:
-    """Tokenise a whitespace/comma separated number list (points data)."""
-    tokens: list[tuple[str, int, int]] = []
-    index = 0
-    length = len(text)
-    while index < length:
-        char = text[index]
-        if char in _SEPARATORS:
+def _read_number(text: str, index: int) -> tuple[str, int] | None:
+    """Match one finite SVG number at ``index``; return ``(token, end)``."""
+    match = _NUMBER_RE.match(text, index)
+    if match is None:
+        return None
+    token = match.group(0)
+    try:
+        value = float(token)
+    except ValueError:  # pragma: no cover - the regex only yields valid numbers
+        return None
+    if not math.isfinite(value):
+        return None
+    return token, match.end()
+
+
+def _parse_arc_group(text: str, index: int) -> int | None:
+    """Parse one 7-argument arc coordinate set, honouring packed flags."""
+    numbers: list[str] = []
+    for position in range(7):
+        index = _skip_separators(text, index)
+        if position in _ARC_FLAG_POSITIONS:
+            if index >= len(text) or text[index] not in "01":
+                return None
             index += 1
             continue
-        match = _NUMBER_RE.match(text, index)
-        if match is None:
-            return tokens, True
-        tokens.append((match.group(0), index, match.end()))
-        index = match.end()
-    return tokens, False
+        token = _read_number(text, index)
+        if token is None:
+            return None
+        numbers.append(token[0])
+        index = token[1]
+    # rx/ry must be non-negative; a negative radius makes the whole arc invalid.
+    if float(numbers[0]) < 0 or float(numbers[1]) < 0:
+        return None
+    return index
+
+
+def _parse_group(text: str, index: int, command: str) -> int | None:
+    """Parse one complete coordinate set for ``command``; ``None`` if partial."""
+    if command in "Aa":
+        return _parse_arc_group(text, index)
+    for _ in range(PATH_ARGS[command]):
+        index = _skip_separators(text, index)
+        token = _read_number(text, index)
+        if token is None:
+            return None
+        index = token[1]
+    return index
 
 
 def path_prefix_info(text: str) -> tuple[str, int, bool]:
     """Return ``(complete_prefix, segment_count, is_whole_value)`` for path data.
 
     ``segment_count`` counts complete coordinate sets (and each ``Z``), which is
-    what the scanner uses for growth rate control.
+    what the scanner uses for growth rate control.  The returned prefix never
+    ends in the middle of a number, command or arc flag.
     """
     if not isinstance(text, str) or not text:
         return "", 0, False
-    tokens, lex_error = _lex_path(text)
-    if not tokens or not tokens[0][0] or tokens[0][1] not in "Mm":
+    length = len(text)
+    index = _skip_separators(text, 0)
+    if index >= length or text[index] not in "Mm":
         return "", 0, False
 
     completed_end = 0
     segments = 0
-    index = 0
-    complete = True
-    while index < len(tokens):
-        is_command, value, _start, end = tokens[index]
-        if not is_command:
-            complete = False
+    command: str | None = None
+    error = False
+    while True:
+        index = _skip_separators(text, index)
+        if index >= length:
             break
-        arg_count = PATH_ARGS.get(value)
-        if arg_count is None:
-            complete = False
-            break
-        if arg_count == 0:
-            completed_end = end
-            segments += 1
+        char = text[index]
+        if char in _PATH_COMMANDS:
+            command = char
             index += 1
-            continue
-        index += 1
-        groups = 0
-        while index < len(tokens) and not tokens[index][0]:
-            if index + arg_count <= len(tokens) and all(
-                not tokens[index + offset][0] for offset in range(arg_count)
-            ):
-                completed_end = tokens[index + arg_count - 1][3]
+            if command in "Zz":
+                completed_end = index
                 segments += 1
-                groups += 1
-                index += arg_count
-            else:
-                complete = False
-                index = len(tokens)
-                break
-        if not complete:
+                # Numbers after closepath require a new command.
+                command = None
+                continue
+        elif command is None:
+            error = True
             break
-        if groups == 0:
-            # A command with no coordinate set (e.g. "M0 0L") is not paintable.
-            complete = False
+        next_index = _parse_group(text, index, command)
+        if next_index is None:
+            error = True
             break
+        index = next_index
+        completed_end = index
+        segments += 1
 
-    complete = complete and not lex_error and index >= len(tokens)
+    complete = not error and segments > 0 and index >= length
     if complete:
-        return text, segments, True
+        # Trim trailing separators so a later, incomplete continuation can
+        # never produce a *shorter* prefix than the one already painted.
+        return text.rstrip(_SEPARATORS), segments, True
     return text[:completed_end].rstrip(_SEPARATORS), segments, False
 
 
@@ -148,13 +162,35 @@ def points_prefix_info(text: str) -> tuple[str, int, bool]:
     """Return ``(complete_prefix, pair_count, is_whole_value)`` for points data."""
     if not isinstance(text, str) or not text:
         return "", 0, False
-    tokens, lex_error = _lex_numbers(text)
+    tokens: list[tuple[str, int, int]] = []
+    index = 0
+    length = len(text)
+    error = False
+    while index < length:
+        char = text[index]
+        if char in _SEPARATORS:
+            index += 1
+            continue
+        match = _NUMBER_RE.match(text, index)
+        if match is None:
+            error = True
+            break
+        try:
+            value = float(match.group(0))
+        except ValueError:  # pragma: no cover - the regex only yields valid numbers
+            error = True
+            break
+        if not math.isfinite(value):
+            error = True
+            break
+        tokens.append((match.group(0), index, match.end()))
+        index = match.end()
     if not tokens:
-        return "", 0, not lex_error
+        return "", 0, not error
     pairs = len(tokens) // 2
-    complete = not lex_error and len(tokens) % 2 == 0
+    complete = not error and len(tokens) % 2 == 0
     if complete:
-        return text, pairs, True
+        return text.rstrip(_SEPARATORS), pairs, True
     if pairs == 0:
         return "", 0, False
     last_end = tokens[pairs * 2 - 1][2]
