@@ -101,6 +101,11 @@ const dom = {
   convertCancelBtn: byId('convertCancelBtn'),
   convertUseBtn: byId('convertUseBtn'),
   convertError: byId('convertError'),
+  cleanupBtn: byId('cleanupBtn'),
+  cleanupSize: byId('cleanupSize'),
+  cleanupCopy: byId('cleanupCopy'),
+  cleanupDownloads: byId('cleanupDownloads'),
+  cleanupHint: byId('cleanupHint'),
 
   stage: byId('stage'),
   phaseLabel: byId('phaseLabel'),
@@ -2121,6 +2126,93 @@ function syncModelsMeta() {
   }
 }
 
+function cleanupSnapshot() {
+  const cleanup = state.models.payload && state.models.payload.cleanup;
+  return cleanup && typeof cleanup === 'object' ? cleanup : null;
+}
+
+function renderCleanup() {
+  if (!dom.cleanupBtn) return;
+  const cleanup = cleanupSnapshot();
+  const busy = modelsBusy() || localConversionRunning() || !state.online;
+  const orphanBytes = cleanup ? Number(cleanup.total_bytes) || 0 : 0;
+  const downloadBytes = cleanup ? Number(cleanup.download_bytes) || 0 : 0;
+  const includeDownloads = Boolean(dom.cleanupDownloads && dom.cleanupDownloads.checked);
+  const bytes = orphanBytes + (includeDownloads ? downloadBytes : 0);
+  const stale = cleanup ? Number(cleanup.stale_runs) || 0 : 0;
+  const orphans = cleanup && Array.isArray(cleanup.orphan_models)
+    ? cleanup.orphan_models.length
+    : 0;
+
+  if (dom.cleanupSize) {
+    dom.cleanupSize.textContent = bytes > 0 ? fmt.bytes(bytes) : 'clean';
+  }
+  if (dom.cleanupCopy) {
+    if (!cleanup) {
+      dom.cleanupCopy.textContent = 'Open a running studio to inspect leftover conversion files.';
+    } else if (cleanup.conversion_active) {
+      dom.cleanupCopy.textContent =
+        'A conversion is running. Leftovers are removed automatically when it ends.';
+    } else if (orphanBytes > 0) {
+      dom.cleanupCopy.textContent =
+        `${stale} abandoned run${stale === 1 ? '' : 's'} and ` +
+        `${orphans} broken checkpoint${orphans === 1 ? '' : 's'} left on disk. ` +
+        'Valid checkpoints are never touched.';
+    } else if (downloadBytes > 0 && includeDownloads) {
+      dom.cleanupCopy.textContent =
+        'Only the cached download is selected. Valid checkpoints stay installed.';
+    } else {
+      dom.cleanupCopy.textContent =
+        'No abandoned conversion files or broken checkpoints. The cached download is optional.';
+    }
+  }
+  if (dom.cleanupDownloads) {
+    dom.cleanupDownloads.disabled = busy || downloadBytes <= 0;
+    dom.cleanupDownloads.parentElement.title =
+      downloadBytes > 0
+        ? `Cached download: ${fmt.bytes(downloadBytes)}`
+        : 'Nothing cached';
+  }
+  dom.cleanupBtn.disabled = busy || bytes <= 0;
+  dom.cleanupBtn.textContent = bytes > 0 ? `Clean up ${fmt.bytes(bytes)}` : 'Clean up';
+  if (dom.cleanupHint) {
+    dom.cleanupHint.textContent = busy
+      ? 'Unavailable while the studio is busy'
+      : 'Keeps every valid checkpoint';
+  }
+}
+
+async function runCleanup() {
+  const includeDownloads = Boolean(dom.cleanupDownloads && dom.cleanupDownloads.checked);
+  const ok = await askConfirm({
+    kicker: 'Clean up',
+    title: 'Remove leftover files?',
+    copy: includeDownloads
+      ? 'This removes abandoned conversion output, the converter working copy, broken checkpoint directories, and the cached download. Valid checkpoints are kept; the next conversion re-downloads.'
+      : 'This removes abandoned conversion output, the converter working copy, and broken checkpoint directories. Valid checkpoints are kept.',
+    confirm: 'Clean up',
+  });
+  if (!ok) return;
+  if (dom.cleanupBtn) dom.cleanupBtn.disabled = true;
+  try {
+    const res = await fetch('/api/models/cleanup', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ include_downloads: includeDownloads }),
+    });
+    if (!res.ok) throw new Error(`cleanup ${res.status}`);
+    const data = await res.json();
+    const freed = Number(data && data.freed_bytes) || 0;
+    toast('success', `Freed ${fmt.bytes(freed)}.`, 'Cleanup complete');
+    await refreshModels({ silent: true });
+  } catch {
+    toast('error', 'Leftover files could not be cleaned up.');
+  } finally {
+    renderCleanup();
+  }
+}
+
 function renderModels() {
   const payload = state.models.payload || { items: [], active: '', converting: null };
   renderModelList(dom.modelsList, payload, {
@@ -2131,6 +2223,7 @@ function renderModels() {
   syncModelsMeta();
   syncModelsControls();
   syncConversionPanel();
+  renderCleanup();
 }
 
 function syncModelsControls() {
@@ -3150,6 +3243,8 @@ function bindEvents() {
     }
   });
   dom.convertBtn.addEventListener('click', startConversion);
+  dom.cleanupBtn.addEventListener('click', runCleanup);
+  dom.cleanupDownloads.addEventListener('change', renderCleanup);
   dom.convertCancelBtn.addEventListener('click', cancelConversion);
   dom.convertUseBtn.addEventListener('click', () => {
     const converted = state.models.conversion.model;

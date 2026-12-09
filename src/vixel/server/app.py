@@ -533,14 +533,31 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        # Recover from a crash/hard stop before accepting requests: kill an
+        # orphaned converter, delete its partial output, and drop library
+        # entries that a killed save left half-written.
+        try:
+            removed = conversions.sweep_stale()
+            if removed:
+                logger.info("startup cleanup removed %d abandoned item(s)", len(removed))
+            swept = getattr(library, "sweep", None)
+            if callable(swept):
+                count = swept()
+                if count:
+                    logger.info("startup cleanup removed %d broken library entrie(s)", count)
+        except Exception:  # noqa: BLE001 - cleanup must never block startup
+            logger.exception("startup cleanup failed")
         service.start()
         try:
             yield
         finally:
+            shutdown = getattr(conversions, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    await asyncio.to_thread(shutdown)
+                except Exception:  # noqa: BLE001 - shutdown must never mask exits
+                    logger.debug("conversion shutdown failed", exc_info=True)
             await service.stop()
-            close = getattr(conversions, "close", None)
-            if callable(close):
-                close()
 
     app = FastAPI(title="Vixel Studio", version=VERSION, lifespan=lifespan)
     app.state.settings = settings
@@ -580,7 +597,37 @@ def create_app(
             "items": [item.to_dict() for item in items],
             "active": active,
             "converting": manager.active,
+            "cleanup": manager.cleanup_preview(),
         }
+
+    @app.post("/api/models/cleanup")
+    async def cleanup_models(request: Request) -> Any:
+        manager = request.app.state.conversions
+        current_service = request.app.state.service
+        if manager.active is not None:
+            return _error_response(409, "converting", "a conversion is already running")
+        status = _status(current_service)
+        if bool(status.get("busy")):
+            return _error_response(409, "busy", "stop the running trace before cleaning up")
+        model = status.get("model") if isinstance(status.get("model"), dict) else {}
+        if model.get("state") == "switching":
+            return _error_response(409, "busy", "a model switch is in progress")
+        try:
+            payload = await request.json()
+        except Exception:  # noqa: BLE001 - an empty body is valid
+            payload = {}
+        if not isinstance(payload, dict):
+            return _error_response(400, "invalid_request", "expected a JSON object")
+        include_downloads = bool(payload.get("include_downloads"))
+        try:
+            result = await asyncio.to_thread(
+                manager.cleanup,
+                include_orphans=True,
+                include_downloads=include_downloads,
+            )
+        except Exception as exc:  # noqa: BLE001 - report, never 500 silently
+            return _error_response(500, "internal", f"cleanup failed: {exc}")
+        return {"ok": True, **result}
 
     @app.post("/api/models/select")
     async def select_model(request: Request) -> Any:

@@ -210,6 +210,25 @@ class Library:
         # success when the entry is actually gone.
         return not d.exists()
 
+    def sweep(self) -> int:
+        """Delete library entries left behind by an interrupted save.
+
+        A valid entry has a readable ``meta.json`` and ``svg.svg``. Anything
+        else under the library root with a valid id (but no live job) is
+        unrecoverable junk from a crash or a hard shutdown; remove it at
+        startup so the on-disk library matches what the API lists.
+        """
+        removed = 0
+        if not self.root.is_dir():
+            return removed
+        for child in list(self.root.iterdir()):
+            if not child.is_dir() or not ID_RE.match(child.name):
+                continue
+            if self.get(child.name) is None:
+                shutil.rmtree(child, ignore_errors=True)
+                removed += 1
+        return removed
+
     def count(self) -> int:
         """Number of entries that ``list`` would return (never includes junk)."""
         if not self.root.is_dir():

@@ -2312,6 +2312,43 @@ input[type="range"]::-moz-range-thumb {
   background: linear-gradient(180deg, rgba(23, 27, 33, .82), rgba(16, 19, 24, .82));
 }
 
+.cleanup-card {
+  padding: 14px;
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  background: rgba(15, 18, 23, .5);
+}
+
+.cleanup-copy {
+  margin: 2px 0 10px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.cleanup-option {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.cleanup-option input {
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+
+.cleanup-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 11px;
+}
+
 .converter-copy {
   margin: 0 0 13px;
   color: #c3c8d1;

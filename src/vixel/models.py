@@ -21,6 +21,8 @@ import logging
 import os
 import re
 import selectors
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -469,6 +471,8 @@ class ConversionSession:
     repo: str | None = None
     finished: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    marker: Path | None = None
+    pid: int | None = None
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -515,6 +519,277 @@ class ConversionManager:
     def is_active(self) -> bool:
         with self._lock:
             return self._active is not None
+
+
+    # ------------------------------------------------------------ markers
+    #
+    # A conversion writes ``models/.vixel-convert-<id>.json`` before it starts.
+    # The marker records the output directory and the converter PID so a later
+    # startup can kill an orphaned subprocess and delete its partial output.
+
+    def _marker_path(self, session: ConversionSession) -> Path:
+        return self.root / f".vixel-convert-{session.id}.json"
+
+    def _write_marker(self, session: ConversionSession) -> None:
+        if session.marker is None:
+            session.marker = self._marker_path(session)
+        payload = {
+            "id": session.id,
+            "pid": session.pid,
+            "out": str(session.out),
+            "dtype": session.dtype,
+            "name": session.name,
+            "started": session.started,
+        }
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".vixel-convert-", suffix=".tmp", dir=str(self.root)
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+                fh.write("\n")
+            os.replace(tmp_name, session.marker)
+        except OSError:
+            logger.warning("could not write conversion marker %s", session.marker, exc_info=True)
+
+    def _remove_marker(self, session: ConversionSession) -> None:
+        marker = session.marker
+        session.marker = None
+        if marker is None:
+            return
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("could not remove conversion marker %s", marker, exc_info=True)
+
+    @staticmethod
+    def _within_root(root: Path, path: Path) -> bool:
+        try:
+            resolved = path.resolve()
+            base = root.resolve()
+        except OSError:
+            return False
+        return resolved != base and resolved.is_relative_to(base)
+
+    @staticmethod
+    def _dir_size(path: Path) -> int:
+        if not path.exists():
+            return 0
+        if path.is_file():
+            try:
+                return path.stat().st_size
+            except OSError:
+                return 0
+        total = 0
+        for child in path.rglob("*"):
+            try:
+                if child.is_file():
+                    total += child.stat().st_size
+            except OSError:
+                continue
+        return total
+
+    def _delete_tree(self, path: Path, *, reason: str) -> int:
+        if not self._within_root(self.root, path) or not path.exists():
+            return 0
+        size = self._dir_size(path)
+        try:
+            shutil.rmtree(path, ignore_errors=True)
+            logger.info("cleaned %s (%s, %s bytes)", path, reason, size)
+        except OSError:
+            logger.warning("could not clean %s", path, exc_info=True)
+            return 0
+        return size
+
+    def _cleanup_work(self) -> int:
+        """Delete the regenerable patched copy left by a finished run."""
+        work = self.root / WORK_DIR_NAME
+        freed = self._delete_tree(work / "patched", reason="converter workspace")
+        for stale in (work / "config.orig.json",):
+            try:
+                if stale.is_file():
+                    freed += stale.stat().st_size
+                    stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return freed
+
+    def _pid_is_converter(self, pid: int) -> bool:
+        try:
+            result = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        command = result.stdout or ""
+        if "convert_model.py" in command:
+            return True
+        # Test/alternate converter scripts are also ours to reap.
+        try:
+            script = self._resolve_script()
+        except Exception:  # noqa: BLE001 - identification is best effort
+            script = None
+        return bool(script and script.name in command)
+
+    def _terminate_pid(self, pid: int) -> None:
+        if not self._pid_is_converter(pid):
+            return
+        logger.warning("stopping orphaned converter pid %s", pid)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+        deadline = time.monotonic() + TERMINATE_GRACE_SECONDS
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return
+            time.sleep(0.1)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    def _read_marker(self, marker: Path) -> dict[str, Any]:
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def sweep_stale(self, *, cleanup_orphans: bool = True) -> list[str]:
+        """Remove abandoned conversion state. Safe to call only when idle.
+
+        - kills an orphaned converter PID recorded in a marker,
+        - keeps a completed model (it has ``.vixel-model.json``),
+        - deletes every other partial output and the marker,
+        - removes the regenerable ``_convert/patched`` copy,
+        - deletes stale ``Unlimited-SVG-*`` dirs that are not valid models
+          and are older than one hour (never a live conversion).
+        """
+        if self.is_active:
+            return []
+        removed: list[str] = []
+        for marker in sorted(self.root.glob(".vixel-convert-*.json")):
+            data = self._read_marker(marker)
+            pid = data.get("pid")
+            if isinstance(pid, int) and pid > 0:
+                self._terminate_pid(pid)
+            raw_out = data.get("out")
+            out = Path(str(raw_out)) if raw_out else None
+            if out is not None and self._within_root(self.root, out) and out.exists():
+                completed = _is_checkpoint(out) and (out / ".vixel-model.json").is_file()
+                if completed:
+                    logger.info("recovered completed conversion %s", out)
+                else:
+                    self._delete_tree(out, reason="abandoned conversion")
+                    removed.append(str(out))
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._cleanup_work()
+        if cleanup_orphans:
+            for directory in self._orphan_dirs():
+                try:
+                    age = time.time() - directory.stat().st_mtime
+                except OSError:
+                    continue
+                if age >= 3600:
+                    self._delete_tree(directory, reason="stale partial model")
+                    removed.append(str(directory))
+        return removed
+
+    def _orphan_dirs(self) -> list[Path]:
+        """Directories that look like our converter output but are not models."""
+        found: list[Path] = []
+        if not self.root.is_dir():
+            return found
+        special = {WORK_DIR_NAME, HF_HOME_NAME}
+        for child in sorted(self.root.iterdir()):
+            if not child.is_dir() or child.name in special or child.name.startswith("."):
+                continue
+            if _is_checkpoint(child):
+                continue
+            if child.name.startswith("Unlimited-SVG-") or (child / ".vixel-model.json").is_file():
+                found.append(child)
+        return found
+
+    def cleanup_preview(self) -> dict[str, Any]:
+        markers = list(self.root.glob(".vixel-convert-*.json")) if self.root.is_dir() else []
+        orphans = self._orphan_dirs()
+        work = self.root / WORK_DIR_NAME
+        patched = work / "patched"
+        download = work / "upstream"
+        hf = self.root / HF_HOME_NAME
+        work_bytes = self._dir_size(patched) + (
+            (work / "config.orig.json").stat().st_size
+            if (work / "config.orig.json").is_file()
+            else 0
+        )
+        download_bytes = self._dir_size(download) + self._dir_size(hf)
+        orphan_bytes = sum(self._dir_size(item) for item in orphans)
+        return {
+            "stale_runs": len(markers),
+            "stale_run_bytes": sum(self._dir_size(p) for p in markers),
+            "orphan_models": [{"path": str(p), "bytes": self._dir_size(p)} for p in orphans],
+            "work_bytes": work_bytes,
+            "download_bytes": download_bytes,
+            # Leftovers only; the optional download cache is reported apart.
+            "total_bytes": work_bytes + orphan_bytes,
+            "conversion_active": self.is_active,
+        }
+
+    def cleanup(
+        self,
+        *,
+        include_orphans: bool = True,
+        include_downloads: bool = False,
+    ) -> dict[str, Any]:
+        if self.is_active:
+            raise ConversionConflict("a conversion is running", code="converting")
+        removed: list[dict[str, Any]] = []
+
+        def take(path: Path, reason: str) -> None:
+            size = self._dir_size(path)
+            if size or path.exists():
+                freed = self._delete_tree(path, reason=reason)
+                removed.append({"path": str(path), "reason": reason, "bytes": freed})
+
+        # sweep_stale deletes old partial outputs without returning their size,
+        # so measure the candidates first for accurate "freed" reporting.
+        sizes: dict[str, int] = {}
+        for marker in self.root.glob(".vixel-convert-*.json"):
+            raw = self._read_marker(marker).get("out")
+            if raw:
+                out_path = Path(str(raw))
+                if self._within_root(self.root, out_path):
+                    sizes[str(out_path)] = self._dir_size(out_path)
+        for directory in self._orphan_dirs():
+            sizes[str(directory)] = self._dir_size(directory)
+
+        for out in self.sweep_stale(cleanup_orphans=True):
+            removed.append(
+                {
+                    "path": out,
+                    "reason": "abandoned conversion",
+                    "bytes": sizes.get(out, 0),
+                }
+            )
+        take(self.root / WORK_DIR_NAME / "patched", "converter workspace")
+        if include_orphans:
+            for directory in self._orphan_dirs():
+                take(directory, "orphan model directory")
+        if include_downloads:
+            take(self.root / WORK_DIR_NAME / "upstream", "cached download")
+            take(self.root / HF_HOME_NAME, "cached download")
+        total = sum(item["bytes"] for item in removed)
+        return {"freed_bytes": total, "removed": removed}
 
     # -------------------------------------------------------------- start
 
@@ -578,6 +853,7 @@ class ConversionManager:
                 repo=repo,
             )
             self._active = session
+            self._write_marker(session)
             self._thread = threading.Thread(
                 target=self._run,
                 args=(session,),
@@ -626,9 +902,16 @@ class ConversionManager:
             active.cancel_event.set()
             return True
 
+    def shutdown(self, timeout: float = 12.0) -> None:
+        """Cancel a running conversion and wait for its cleanup to finish."""
+        self.cancel()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout)
+
     def close(self) -> None:
         """Best-effort shutdown: stop a conversion if one is still running."""
-        self.cancel()
+        self.shutdown()
 
     # -------------------------------------------------------------- events
 
@@ -647,6 +930,10 @@ class ConversionManager:
         if session.finished:
             return
         session.finished = True
+        if event_type in {"cancelled", "error"}:
+            self._delete_tree(session.out, reason=f"{event_type} conversion")
+        self._remove_marker(session)
+        self._cleanup_work()
         self._emit(session, event_type, **fields)
         try:
             session.loop.call_soon_threadsafe(session.queue.put_nowait, None)
@@ -748,6 +1035,9 @@ class ConversionManager:
         except OSError as exc:
             self._finish(session, "error", code="internal", message=_short_message(exc))
             return
+
+        session.pid = process.pid
+        self._write_marker(session)
 
         selector = selectors.DefaultSelector()
         decoder = codecs.getincrementaldecoder("utf-8")("replace")

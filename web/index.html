@@ -475,6 +475,22 @@
           <p class="convert-error" id="convertError" role="alert" hidden></p>
         </div>
       </section>
+
+      <section class="cleanup-card" aria-labelledby="cleanupTitle">
+        <div class="section-row">
+          <h3 class="inspect-heading" id="cleanupTitle">Leftovers</h3>
+          <span class="micro" id="cleanupSize">—</span>
+        </div>
+        <p class="cleanup-copy" id="cleanupCopy">Abandoned conversions and their working copies are removed automatically when the next conversion finishes or the studio restarts.</p>
+        <label class="cleanup-option">
+          <input type="checkbox" id="cleanupDownloads">
+          <span>Also remove the cached download (≈6.7 GB; the next conversion re-downloads it)</span>
+        </label>
+        <div class="cleanup-actions">
+          <button type="button" class="btn btn-ghost" id="cleanupBtn">Clean up</button>
+          <span class="converter-hint" id="cleanupHint">Keeps every valid checkpoint</span>
+        </div>
+      </section>
     </div>
   </div>
 </dialog>

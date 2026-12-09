@@ -113,6 +113,11 @@ resumes when it finishes; the new checkpoint then appears in the model list — 
 range. It converted, loaded and decoded correctly here (109 tok/s, valid SVG), but A/B it
 against `bf16` on your own fixtures before trusting it.
 
+Cancelled or failed conversions are cleaned up automatically: the partial output, the
+converter marker and the ~6.7 GB working copy are removed, and the next startup kills an
+orphaned converter and sweeps any abandoned run. The Models dialog also has a **Leftovers**
+section with an optional *also remove the cached download* switch for a manual sweep.
+
 Measured on this M1 Max: **8-bit ~160 tok/s / 5.7 GB peak, bf16 ~113 tok/s / 8.3 GB,
 fp16 ~109 tok/s / 8.3 GB**. Switching checkpoints is live (no server restart) and takes
 about 1.5 s; the vision-embedding cache is namespaced per checkpoint so the variants never
@@ -211,6 +216,7 @@ More: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · model/preprocessing detail
 | **Vision tokens != 1024** | The backend records a warning and `tools/parity.py` prints the observed count. The conversion or preprocessing does not match the expected vision prefix. Re-run parity, inspect the conversion/config, and do not trust that output. |
 | **Loops or repetition** | Raise temperature for photos (0.5–0.8); keep charts near 0–0.3. Lower `max_tokens` if a run is going in circles and cancel it. |
 | **Truncated/invalid SVG** | The model hit the 30,000-token ceiling, emitted a loop, or stopped early. The studio auto-closes tags and validates; if `valid=false`, try a lower temperature/higher max_tokens, or a simpler image. |
+| **Disk filling after a cancelled conversion** | The app removes partial output and the working copy automatically on cancel/error and at the next start; use **Models → Leftovers → Clean up** (optionally including the cached ~6.7 GB download) if anything remains. |
 | **HEIC/HEIF/AVIF upload rejected** | These formats ship with the app (`pillow-heif` is a core dependency). If one is rejected, re-run `uv sync --extra dev`, check the file is not truncated or over the upload cap, and convert to PNG/JPEG as a fallback. |
 | **Busy (409)** | One job at a time by design. Wait for the current job to finish or cancel it. |
 
