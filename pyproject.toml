@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vixel-studio"
+version = "0.1.0"
+description = "Live local SVG tracing studio for Baidu Unlimited-SVG on Apple Silicon"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn>=0.29",
+  "pillow>=10.3",
+  "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+mlx = ["mlx-vlm>=0.8.4,<0.9"]
+dev = ["pytest>=8", "httpx>=0.28", "ruff>=0.5"]
+tooling = [
+  "huggingface_hub>=0.30",
+  "torch>=2.4",
+  "transformers>=4.46",
+  "safetensors>=0.4",
+  "einops",
+  "addict",
+  "easydict",
+  "accelerate",
+]
+
+[project.scripts]
+vixel = "vixel.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vixel"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = ["slow: requires model weights"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]

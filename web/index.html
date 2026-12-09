@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0d0f12">
+<meta name="description" content="Vixel Studio — a local live SVG trace studio. Drop an image, watch Unlimited-SVG write vector, stroke by stroke.">
+<title>Vixel Studio — svg trace studio</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2314171c'/%3E%3Cpath d='M8 9l8 15 8-15' fill='none' stroke='%23e2543a' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='24' cy='9' r='2.2' fill='%237ee0b8'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<a class="skip-link" href="#stage">Skip to canvas</a>
+<div class="sr-only" id="announcer" role="status" aria-live="polite"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 32 32" width="26" height="26" fill="none">
+        <rect x="1" y="1" width="30" height="30" rx="8" stroke="currentColor" stroke-opacity=".22"></rect>
+        <path d="M9 10.5 16 23l7-12.5" stroke="var(--accent)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"></path>
+        <circle cx="24.2" cy="10.5" r="2" fill="var(--live)"></circle>
+      </svg>
+    </span>
+    <span class="brand-text">
+      <span class="wordmark">VIXEL</span>
+      <span class="subtitle">svg trace studio</span>
+    </span>
+  </div>
+
+  <div class="status-cluster">
+    <span class="status-pill" id="statusPill" data-state="idle" role="status" aria-live="polite" title="Studio status">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span id="statusText">Idle</span>
+    </span>
+  </div>
+
+  <div class="top-actions">
+    <span class="backend-chip" id="backendChip" title="Inference backend">
+      <span class="backend-dot" aria-hidden="true"></span>
+      <span id="backendLabel">Checking</span>
+    </span>
+    <span class="model-status" id="modelStatus" title="Model status">checking backend…</span>
+    <button type="button" class="btn btn-ghost btn-top" id="demoBtn" title="Run a bundled demo trace" aria-label="Run demo trace">
+      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="M5.5 3.6v8.8L12.4 8 5.5 3.6Z" fill="currentColor"></path></svg>
+      <span>Demo</span>
+    </button>
+    <button type="button" class="btn btn-ghost btn-top" id="libraryBtn" aria-expanded="false" aria-controls="library" title="Browse recent traces">
+      <span>Library</span>
+      <span class="count-pill" id="libraryCount" aria-label="library count">0</span>
+    </button>
+  </div>
+</header>
+
+<main class="workspace">
+  <aside class="rail" id="rail" aria-label="Trace setup">
+    <div class="rail-mobile-head">
+      <span class="eyebrow">Trace setup</span>
+      <button type="button" class="icon-btn" id="closeRail" aria-label="Close trace setup">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
+      </button>
+    </div>
+    <div class="rail-scroll">
+      <section class="rail-section">
+        <div class="section-heading">
+          <span class="eyebrow">Source image</span>
+          <span class="micro" id="imageHint">PNG · JPG · WEBP</span>
+        </div>
+        <div class="drop-shell">
+          <button type="button" class="dropzone" id="dropzone" aria-label="Choose an image to trace">
+            <span class="dz-face dz-idle">
+              <span class="dz-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
+                  <circle cx="8.5" cy="9.5" r="1.6"></circle>
+                  <path d="m4.5 17 4.6-4.6 3.3 3.2 2.7-2.4 4.4 3.8"></path>
+                </svg>
+              </span>
+              <span class="dz-copy">
+                <span class="dz-title">Drop an image</span>
+                <span class="dz-hint">or click to browse · paste anywhere</span>
+              </span>
+            </span>
+            <span class="dz-face dz-preview" hidden>
+              <span class="dz-thumb-wrap"><img id="previewImg" class="dz-thumb" alt="Selected source image"></span>
+              <span class="dz-meta">
+                <span class="dz-filename" id="fileName">image.png</span>
+                <span class="dz-dims" id="fileMeta">—</span>
+                <span class="dz-replace">Click to replace</span>
+              </span>
+            </span>
+          </button>
+          <button type="button" class="file-clear" id="clearFile" aria-label="Remove selected image" hidden>
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7" stroke-linecap="round"></path></svg>
+          </button>
+          <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+        </div>
+        <p class="rail-note subtle" id="imageNote">2048 × 2048 trace canvas · EXIF handled locally</p>
+        <div class="rail-notice" id="railNotice" role="status" aria-live="polite" hidden></div>
+      </section>
+
+      <section class="rail-section">
+        <div class="section-heading">
+          <span class="eyebrow">Generation</span>
+          <span class="micro">local</span>
+        </div>
+
+        <div class="control">
+          <div class="control-label">
+            <label for="tempRange">Temperature</label>
+            <output class="control-value" id="tempOut" for="tempRange">0.20</output>
+          </div>
+          <input type="range" id="tempRange" min="0" max="1" step="0.05" value="0.2" aria-describedby="tempHint">
+          <p class="hint" id="tempHint">0 precise · 0.7 painterly</p>
+        </div>
+
+        <div class="control">
+          <div class="control-label">
+            <label for="maxTokens">Max tokens</label>
+          </div>
+          <div class="select-shell">
+            <select id="maxTokens">
+              <option value="4000">4,000</option>
+              <option value="8000">8,000</option>
+              <option value="12000">12,000</option>
+              <option value="20000" selected>20,000</option>
+              <option value="30000">30,000</option>
+            </select>
+            <svg viewBox="0 0 12 8" width="10" height="7" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+          </div>
+        </div>
+
+        <div class="control">
+          <div class="control-label">
+            <label for="seed">Seed</label>
+            <span class="optional">optional</span>
+          </div>
+          <input type="number" id="seed" class="text-input" inputmode="numeric" min="0" step="1" placeholder="random each run" autocomplete="off">
+        </div>
+      </section>
+    </div>
+
+    <div class="rail-actions">
+      <button type="button" class="btn btn-cancel" id="cancelBtn" hidden>
+        <span class="cancel-square" aria-hidden="true"></span>
+        <span id="cancelLabel">Cancel trace</span>
+      </button>
+      <button type="button" class="btn btn-primary" id="traceBtn" disabled>
+        <svg viewBox="0 0 18 18" width="15" height="15" fill="none" aria-hidden="true">
+          <path d="M9 1.8v3.2M9 13v3.2M1.8 9H5M13 9h3.2M3.9 3.9l2.2 2.2M11.9 11.9l2.2 2.2M14.1 3.9l-2.2 2.2M6.1 11.9l-2.2 2.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"></path>
+          <circle cx="9" cy="9" r="2.3" stroke="currentColor" stroke-width="1.3"></circle>
+        </svg>
+        <span id="traceLabel">Trace image</span>
+        <kbd class="btn-kbd">⌘↵</kbd>
+      </button>
+      <p class="rail-foot">Local only · nothing leaves this machine</p>
+    </div>
+  </aside>
+
+  <section class="center" aria-label="Live canvas">
+    <h1 class="sr-only">Vixel Studio live SVG trace canvas</h1>
+    <div class="stage" id="stage" tabindex="-1" aria-busy="false">
+      <div class="stage-meta stage-meta-left">
+        <span class="meta-phase" id="phaseLabel">Idle</span>
+        <span class="meta-sep" aria-hidden="true"></span>
+        <span class="meta-time" id="elapsedLabel">0:00.0</span>
+      </div>
+      <div class="stage-meta stage-meta-right">
+        <span id="tokenLabel">0 tok</span>
+        <span class="meta-sep" aria-hidden="true"></span>
+        <span class="meta-dim" id="tpsLabel">— tok/s</span>
+      </div>
+
+      <div class="paper-wrap">
+        <div class="paper" id="paper">
+          <div class="paper-grid" aria-hidden="true"></div>
+          <div class="paper-underlay" id="paperUnderlay" aria-hidden="true">
+            <img id="underlayImg" alt="" decoding="async">
+          </div>
+          <svg id="liveSvg" class="live-svg" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet" viewBox="0 0 2048 2048" role="img" aria-label="Live SVG trace"></svg>
+
+          <div class="empty-state" id="emptyState">
+            <svg class="empty-art" viewBox="0 0 280 168" fill="none" aria-hidden="true">
+              <g transform="rotate(-2.4 76 80)">
+                <rect x="22" y="30" width="106" height="84" rx="4" stroke="#1a1c1f" stroke-opacity=".48" stroke-width="1.2"></rect>
+                <rect x="28" y="36" width="94" height="72" rx="2" fill="#1a1c1f" fill-opacity=".035"></rect>
+                <circle cx="61" cy="58" r="8.5" fill="#e2543a" fill-opacity=".9"></circle>
+                <path d="M30 100 60 74l20 16 16-12 22 22" stroke="#1a1c1f" stroke-opacity=".64" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"></path>
+                <path d="M30 105h94" stroke="#1a1c1f" stroke-opacity=".14"></path>
+                <path d="M41 30v-5M38 27.5h6" stroke="#1a1c1f" stroke-opacity=".28" stroke-width="1.1" stroke-linecap="round"></path>
+              </g>
+              <text x="24" y="134">RASTER</text>
+              <path d="M143 82h30" stroke="#8a919e" stroke-width="1.05" stroke-dasharray="2 4" stroke-linecap="round"></path>
+              <path d="m167 77.5 5.5 4.5-5.5 4.5" stroke="#8a919e" stroke-width="1.05" stroke-linecap="round" stroke-linejoin="round"></path>
+              <path d="M199 58 239 47.5 253 84 216 104 190 88Z" stroke="#e2543a" stroke-width="1.35" stroke-linejoin="round" fill="#e2543a" fill-opacity=".045"></path>
+              <path d="M199 58 216 104M239 47.5 190 88M253 84 199 58" stroke="#1a1c1f" stroke-opacity=".18" stroke-width=".85"></path>
+              <g fill="#f4f0e6" stroke="#1a1c1f" stroke-width="1.1">
+                <rect x="195" y="54" width="8" height="8"></rect>
+                <rect x="235" y="43.5" width="8" height="8"></rect>
+                <rect x="249" y="80" width="8" height="8"></rect>
+                <rect x="212" y="100" width="8" height="8"></rect>
+                <rect x="186" y="84" width="8" height="8"></rect>
+              </g>
+              <circle cx="216" cy="76" r="3" fill="#e2543a"></circle>
+              <text x="196" y="134">VECTOR</text>
+              <path d="M18 20h7M21.5 16.5v7" stroke="#8a919e" stroke-opacity=".38" stroke-width="1"></path>
+              <path d="M257 125h6M260 122v6" stroke="#8a919e" stroke-opacity=".3" stroke-width="1"></path>
+            </svg>
+            <h2 class="empty-title">Drop an image. Watch it become vector.</h2>
+            <p class="empty-copy">Runs locally on your Mac. Nothing leaves this machine.</p>
+            <button type="button" class="text-link" id="emptyDemoBtn">
+              <span>Try the demo</span>
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M3 8h9m-3.5-3.5L12 8l-3.5 3.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+            </button>
+          </div>
+
+          <div class="tracing-tag" id="tracingTag" hidden>
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span>tracing</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="progress-track" id="progressTrack" aria-hidden="true"><span id="progressBar"></span></div>
+    </div>
+
+    <footer class="stage-foot">
+      <div class="foot-status">
+        <span class="foot-dot" id="canvasDot" aria-hidden="true"></span>
+        <span id="canvasMeta">2048² canvas · awaiting input</span>
+      </div>
+      <div class="foot-actions">
+        <button type="button" class="btn btn-tool" id="downloadSvgBtn" disabled>
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><path d="M8 2.5v7m0 0L5.2 6.7M8 9.5l2.8-2.8M2.8 11.5v1.2c0 .5.4.8.8.8h8.8c.4 0 .8-.3.8-.8v-1.2" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+          SVG
+        </button>
+        <button type="button" class="btn btn-tool" id="downloadPngBtn" disabled>
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="2.3" y="2.8" width="11.4" height="10.4" rx="1.3"></rect><path d="M2.8 10.5 6 7.4l2.4 2.2 1.7-1.4 2.9 2.4" stroke-linecap="round" stroke-linejoin="round"></path><circle cx="6" cy="5.6" r=".9"></circle></svg>
+          PNG
+        </button>
+        <button type="button" class="btn btn-tool" id="copyBtn" disabled>
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"></rect><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke-linecap="round"></path></svg>
+          Copy
+        </button>
+        <span class="foot-sep" aria-hidden="true"></span>
+        <button type="button" class="btn btn-tool only-mobile" id="railToggle" aria-expanded="false" aria-controls="rail">Image</button>
+        <button type="button" class="btn btn-tool only-narrow" id="inspectorToggle" aria-expanded="false" aria-controls="inspector">
+          Inspector
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><path d="M3 5h10M3 8h10M3 11h10" stroke-linecap="round"></path></svg>
+        </button>
+      </div>
+    </footer>
+  </section>
+
+  <aside class="inspector" id="inspector" aria-label="Inspector">
+    <div class="inspector-head">
+      <div class="inspector-title">
+        <span class="eyebrow">Inspector</span>
+        <span class="inspector-sub">trace telemetry</span>
+      </div>
+      <button type="button" class="icon-btn inspector-close" id="closeInspector" aria-label="Close inspector">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
+      </button>
+    </div>
+
+    <div class="inspector-scroll">
+      <section class="inspector-section">
+        <div class="section-row">
+          <h2 class="inspect-heading">Trace</h2>
+          <span class="inspect-meta" id="jobIdLabel">no job yet</span>
+        </div>
+        <div class="stat-grid">
+          <div class="stat">
+            <span class="stat-label">TTFT</span>
+            <span class="stat-value" id="statTtft">—</span>
+          </div>
+          <div class="stat">
+            <span class="stat-label">tok/s</span>
+            <span class="stat-value" id="statTps">—</span>
+          </div>
+          <div class="stat">
+            <span class="stat-label">tokens</span>
+            <span class="stat-value" id="statTokens">0</span>
+          </div>
+          <div class="stat">
+            <span class="stat-label">elements</span>
+            <span class="stat-value" id="statNodes">0</span>
+          </div>
+        </div>
+        <div class="stat-foot">
+          <span id="statBackend">backend · —</span>
+          <span id="statBytes">0 B</span>
+        </div>
+      </section>
+
+      <section class="inspector-section">
+        <div class="section-row">
+          <h2 class="inspect-heading">Timeline</h2>
+          <span class="inspect-meta" id="timelineMeta">idle</span>
+        </div>
+        <ol class="timeline" id="timeline">
+          <li class="tl-row" data-phase="encoding">
+            <span class="tl-dot" aria-hidden="true"></span>
+            <span class="tl-name">Encode image</span>
+            <span class="tl-time">—</span>
+          </li>
+          <li class="tl-row" data-phase="prefill">
+            <span class="tl-dot" aria-hidden="true"></span>
+            <span class="tl-name">Prefill vision</span>
+            <span class="tl-time">—</span>
+          </li>
+          <li class="tl-row" data-phase="streaming">
+            <span class="tl-dot" aria-hidden="true"></span>
+            <span class="tl-name">Stream SVG</span>
+            <span class="tl-time">—</span>
+          </li>
+          <li class="tl-row" data-phase="validating">
+            <span class="tl-dot" aria-hidden="true"></span>
+            <span class="tl-name">Validate output</span>
+            <span class="tl-time">—</span>
+          </li>
+        </ol>
+      </section>
+
+      <section class="inspector-section" id="warningsSection" hidden>
+        <div class="section-row">
+          <h2 class="inspect-heading">Warnings</h2>
+          <span class="inspect-meta" id="warningCount">0</span>
+        </div>
+        <ul class="warning-list" id="warningList"></ul>
+      </section>
+
+      <section class="inspector-section source-section">
+        <details class="source-details" id="sourceDetails" open>
+          <summary class="source-summary">
+            <span class="summary-chevron" aria-hidden="true">
+              <svg viewBox="0 0 12 8" width="9" height="6" fill="none" stroke="currentColor" stroke-width="1.3"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+            </span>
+            <span class="inspect-heading">Source</span>
+            <span class="summary-meta" id="sourceMeta">0 chars</span>
+            <span class="summary-spacer"></span>
+            <button type="button" class="icon-btn copy-source" id="copySourceBtn" aria-label="Copy SVG source" disabled>
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"></rect><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke-linecap="round"></path></svg>
+            </button>
+          </summary>
+          <pre class="source-pre" id="sourceScroll" tabindex="0" aria-label="Raw SVG stream"><code id="codePane"></code></pre>
+        </details>
+      </section>
+
+      <p class="inspector-foot">Replay engine · strict DOM ops · local</p>
+    </div>
+  </aside>
+</main>
+
+<section class="library" id="library" aria-label="Trace library" hidden>
+  <div class="library-head">
+    <div class="library-title">
+      <span class="eyebrow">Library</span>
+      <span class="library-sub" id="librarySub">recent traces</span>
+    </div>
+    <div class="library-actions">
+      <button type="button" class="btn btn-tool" id="refreshLibraryBtn">
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.8v3.4h-3.4" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+        Refresh
+      </button>
+      <button type="button" class="icon-btn" id="closeLibrary" aria-label="Close library">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
+      </button>
+    </div>
+  </div>
+  <div class="library-body">
+    <p class="library-empty" id="libraryEmpty">No traces yet. Finished traces land here automatically.</p>
+    <ul class="library-list" id="libraryList"></ul>
+  </div>
+</section>
+
+<div class="scrim" id="scrim" hidden></div>
+<div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+<dialog class="confirm-dialog" id="confirmDialog" aria-labelledby="confirmTitle" aria-describedby="confirmCopy">
+  <form method="dialog" class="confirm-body">
+    <span class="eyebrow" id="confirmKicker">Delete trace</span>
+    <h2 class="confirm-title" id="confirmTitle">Remove this trace?</h2>
+    <p class="confirm-copy" id="confirmCopy">This removes the SVG and its source image from the local library. It cannot be undone.</p>
+    <div class="confirm-actions">
+      <button type="submit" class="btn btn-ghost" value="cancel" id="confirmCancel">Cancel</button>
+      <button type="submit" class="btn btn-danger" value="confirm" id="confirmDelete">Delete</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="bootFallback" role="alert" style="display:none;position:fixed;inset:0;z-index:9999;background:#0d0f12;color:#f4f0e6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;padding:32px;align-items:center;justify-content:center;">
+  <div style="width:min(430px,100%);border:1px solid #242a33;background:linear-gradient(180deg,#14171c,#101318);border-radius:14px;padding:26px;box-shadow:0 30px 90px rgba(0,0,0,.55);">
+    <div style="font-weight:800;letter-spacing:.22em;font-size:15px;">VIXEL</div>
+    <div style="margin-top:5px;font-family:ui-monospace,Menlo,monospace;font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:#8a919e;">svg trace studio</div>
+    <div style="height:1px;background:#242a33;margin:20px 0;"></div>
+    <div style="font-size:16px;font-weight:600;letter-spacing:-.01em;">Static preview</div>
+    <p style="margin:8px 0 0;color:#a9b0bb;font-size:13px;line-height:1.6;">
+      The studio UI is a local app. Start Vixel from the repo
+      (<code style="font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:#e8b45a;">uv run vixel</code>) and open the URL it prints.
+      Nothing was uploaded and no trace is running.
+    </p>
+    <p style="margin:14px 0 0;color:#69717e;font-size:11px;line-height:1.5;">
+      If you are already running the server, check the browser console — the module assets may not have loaded.
+    </p>
+  </div>
+</div>
+<noscript>
+  <div style="position:fixed;inset:0;z-index:10000;background:#0d0f12;color:#f4f0e6;display:grid;place-items:center;padding:32px;font-family:system-ui,sans-serif;text-align:center;">
+    <p>Vixel Studio needs JavaScript to replay the live SVG trace.</p>
+  </div>
+</noscript>
+
+<script>
+(function () {
+  var timer = setTimeout(function () {
+    if (!window.__VIXEL_BOOTED__) {
+      var fallback = document.getElementById('bootFallback');
+      if (fallback) fallback.style.display = 'flex';
+    }
+  }, 1600);
+  window.__vixelBootTimer = timer;
+})();
+</script>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

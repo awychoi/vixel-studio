@@ -1,0 +1,555 @@
+"""FastAPI HTTP edge for Vixel Studio.
+
+The generation core lives in :mod:`vixel.gen` and is imported lazily so this
+module, and :func:`create_app` with an injected service, stay importable while
+that package is being written in parallel.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    PlainTextResponse,
+    StreamingResponse,
+)
+from PIL import Image, ImageOps, UnidentifiedImageError
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import MutableHeaders, UploadFile
+from starlette.staticfiles import StaticFiles
+
+from ..config import VERSION, Settings
+from ..jobs import Library
+from .sse import job_stream
+
+logger = logging.getLogger(__name__)
+
+SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "X-Accel-Buffering": "no",
+    "Connection": "keep-alive",
+}
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+LIBRARY_SOURCE_LIMIT = 30 * 1024 * 1024
+LIBRARY_PREVIEW_MAX = 2048
+
+WEB_ASSETS_MISSING = (
+    "Vixel Studio's web client is not installed.\n"
+    "Expected web/index.html next to the repository root.\n"
+)
+
+DEFAULT_MAX_TOKENS = 20000
+
+
+class UploadRejected(Exception):
+    """An upload the HTTP edge refuses before it reaches the generation core."""
+
+    def __init__(self, code: str, message: str, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+
+def _error_response(status_code: int, code: str, message: str, **extra: Any) -> JSONResponse:
+    body: dict[str, Any] = {"code": code, "message": message}
+    body.update(extra)
+    return JSONResponse(status_code=status_code, content=body)
+
+
+def _not_found(detail: str = "not found") -> JSONResponse:
+    return JSONResponse(status_code=404, content={"detail": detail})
+
+
+def _form_value(form: Any, key: str) -> str | None:
+    value = form.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _truthy(value: str | None) -> bool:
+    return value is not None and value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_float(value: str | None, default: float) -> float:
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_int(value: str | None, default: int) -> int:
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_optional_int(value: str | None) -> int | None:
+    if value is None or not value.strip():
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _status(service: Any) -> dict[str, Any]:
+    try:
+        value = service.status()
+    except Exception:  # pragma: no cover - defensive
+        logger.exception("service.status() failed")
+        return {}
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _model_state(status: dict[str, Any]) -> dict[str, Any]:
+    model = status.get("model")
+    if isinstance(model, dict):
+        return {
+            "state": str(model.get("state") or status.get("model_state") or "unknown"),
+            "id": model.get("id", status.get("model_id")),
+            "detail": str(model.get("detail") or status.get("model_detail") or ""),
+        }
+    return {
+        "state": str(model or status.get("model_state") or "unknown"),
+        "id": status.get("model_id"),
+        "detail": str(status.get("model_detail") or ""),
+    }
+
+
+def _model_detail(status: dict[str, Any]) -> str:
+    model = _model_state(status)
+    if model["detail"]:
+        return model["detail"]
+    return f"model state: {model['state']}"
+
+
+def _backend_name(settings: Settings, service: Any, status: dict[str, Any]) -> str:
+    name = status.get("backend")
+    if name:
+        return str(name)
+    backend = getattr(service, "backend", None)
+    backend_id = getattr(backend, "id", None)
+    if backend_id:
+        return str(backend_id)
+    return str(settings.backend)
+
+
+def _jsonable(value: Any) -> Any:
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict):
+        return to_dict()
+    return value
+
+
+def _is_busy_error(exc: BaseException) -> bool:
+    try:
+        from ..gen.base import Busy
+
+        if isinstance(exc, Busy):
+            return True
+    except Exception:  # pragma: no cover - core not importable
+        pass
+    return type(exc).__name__ == "Busy"
+
+
+def _is_backend_unavailable_error(exc: BaseException) -> bool:
+    try:
+        from ..gen.base import BackendUnavailable
+
+        if isinstance(exc, BackendUnavailable):
+            return True
+    except Exception:  # pragma: no cover - core not importable
+        pass
+    return type(exc).__name__ == "BackendUnavailable"
+
+
+def _make_params(temperature: float, max_tokens: int, seed: int | None) -> Any:
+    from ..gen.base import GenerationParams
+
+    return GenerationParams(temperature=temperature, max_tokens=max_tokens, seed=seed)
+
+
+def _exception_code(exc: BaseException) -> str:
+    for attribute in ("code", "error_code"):
+        value = getattr(exc, attribute, None)
+        if value is None:
+            continue
+        value = getattr(value, "value", value)
+        return str(value)
+    return ""
+
+
+async def _preprocess_upload(data: bytes) -> Any:
+    """Run the core preprocessor off the event loop and normalise its errors."""
+    try:
+        from ..gen.preprocess import preprocess_image
+    except Exception as exc:  # pragma: no cover - core not importable yet
+        raise UploadRejected("internal", f"image preprocessing is unavailable: {exc}", 500) from exc
+
+    try:
+        return await run_in_threadpool(preprocess_image, data)
+    except Exception as exc:
+        code = _exception_code(exc)
+        message = str(exc) or type(exc).__name__
+        if code == "unsupported_format":
+            raise UploadRejected(code, message, 415) from exc
+        if code == "image_too_large":
+            raise UploadRejected(code, message, 413) from exc
+        if code == "invalid_image":
+            raise UploadRejected(code, message, 400) from exc
+        if isinstance(
+            exc,
+            (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError),
+        ):
+            raise UploadRejected("invalid_image", message, 400) from exc
+        raise UploadRejected("internal", f"image preprocessing failed: {message}", 500) from exc
+
+
+def _library_source(data: bytes, fallback: bytes | None = None) -> bytes | None:
+    """Pick the bytes stored as ``source.png`` for a library entry.
+
+    Small PNG uploads are stored verbatim so the library shows exactly what the
+    user picked. Everything else (non-PNG, or an unreasonably large upload) is
+    re-encoded to a portable PNG capped at 2048 px.
+    """
+    if len(data) <= LIBRARY_SOURCE_LIMIT and data.startswith(PNG_SIGNATURE):
+        return data
+    try:
+        with Image.open(io.BytesIO(data)) as opened:
+            image = ImageOps.exif_transpose(opened)
+            if image.mode not in ("RGB", "RGBA"):
+                has_alpha = "A" in image.getbands()
+                image = image.convert("RGBA" if has_alpha else "RGB")
+            image.thumbnail((LIBRARY_PREVIEW_MAX, LIBRARY_PREVIEW_MAX), Image.Resampling.LANCZOS)
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG")
+            return buffer.getvalue()
+    except Exception:  # pragma: no cover - preprocess already validated the image
+        logger.warning("could not re-encode the library source image", exc_info=True)
+        return fallback
+
+
+# ---------------------------------------------------------------------------
+# Service factory (inline on purpose; the CLI only calls create_app)
+# ---------------------------------------------------------------------------
+
+
+def _mlx_available() -> bool:
+    for module in ("mlx", "mlx_vlm"):
+        try:
+            if importlib.util.find_spec(module) is None:
+                return False
+        except (ImportError, ValueError):  # pragma: no cover - odd packaging
+            return False
+    return True
+
+
+def _has_model_dir(model_dir: Path) -> bool:
+    try:
+        if not model_dir.is_dir():
+            return False
+        if (model_dir / "config.json").is_file():
+            return True
+        if model_dir.name == "Unlimited-SVG-8bit":
+            return True
+        if (model_dir / "Unlimited-SVG-8bit").is_dir():
+            return True
+        return any(model_dir.iterdir())
+    except OSError:  # pragma: no cover - unreadable path
+        return False
+
+
+def _build_service(settings: Settings) -> Any:
+    from ..gen.fake import FakeBackend
+    from ..gen.worker import GeneratorService
+
+    settings.ensure_dirs()
+    trace = settings.fixtures_dir / "traces" / settings.demo_trace
+    demo_backend = FakeBackend(trace, settings.demo_rate)
+    name = (settings.backend or "auto").strip().lower()
+
+    if name == "fake":
+        backend = FakeBackend(trace, settings.demo_rate)
+    elif name == "mlx":
+        from ..gen.mlx_backend import MLXBackend
+
+        backend = MLXBackend(settings.model_dir, settings.library_dir / "_cache")
+    elif name == "auto":
+        backend = None
+        if _mlx_available() and _has_model_dir(settings.model_dir):
+            try:
+                from ..gen.mlx_backend import MLXBackend
+
+                backend = MLXBackend(settings.model_dir, settings.library_dir / "_cache")
+            except Exception:  # pragma: no cover - optional dependency/weights
+                logger.warning("MLX backend unavailable, falling back to fake", exc_info=True)
+        if backend is None:
+            backend = FakeBackend(trace, settings.demo_rate)
+    else:
+        raise ValueError(f"unknown backend {settings.backend!r}; expected auto, mlx or fake")
+
+    return GeneratorService(backend, demo_backend, settings, Library(settings.library_dir))
+
+
+# ---------------------------------------------------------------------------
+# Development static-file caching
+# ---------------------------------------------------------------------------
+
+
+def _is_web_asset_path(path: str) -> bool:
+    return path == "/" or path == "/static" or path.startswith("/static/")
+
+
+class _NoStoreWebMiddleware:
+    """Add ``Cache-Control: no-store`` to the dev web client only."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or not _is_web_asset_path(scope.get("path", "")):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_no_store(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, send_no_store)
+
+
+def _index_response(settings: Settings) -> Any:
+    index = settings.web_dir / "index.html"
+    if not index.is_file():
+        return PlainTextResponse(
+            WEB_ASSETS_MISSING, status_code=503, headers={"Cache-Control": "no-store"}
+        )
+    return FileResponse(
+        index, media_type="text/html", headers={"Cache-Control": "no-store"}
+    )
+
+
+# ---------------------------------------------------------------------------
+# App factory
+# ---------------------------------------------------------------------------
+
+
+def create_app(settings: Settings | None = None, service: Any = None) -> FastAPI:
+    """Build the HTTP edge.
+
+    ``service`` is injected by tests; when omitted it is constructed from
+    ``settings`` using the generation core (imported lazily).
+    """
+    settings = settings or Settings.from_env()
+    if service is None:
+        service = _build_service(settings)
+
+    library = getattr(service, "library", None)
+    if library is None:
+        library = Library(settings.library_dir)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        service.start()
+        try:
+            yield
+        finally:
+            await service.stop()
+
+    app = FastAPI(title="Vixel Studio", version=VERSION, lifespan=lifespan)
+    app.state.settings = settings
+    app.state.service = service
+    app.state.library = library
+    app.add_middleware(_NoStoreWebMiddleware)
+
+    # -- API ---------------------------------------------------------------
+
+    @app.get("/api/health")
+    async def health(request: Request) -> dict[str, Any]:
+        current_service = request.app.state.service
+        status = _status(current_service)
+        return {
+            "ok": True,
+            "version": VERSION,
+            "backend": _backend_name(request.app.state.settings, current_service, status),
+            "real": bool(status.get("real")),
+            "model": _model_state(status),
+            "busy": bool(status.get("busy")),
+            "job": status.get("job"),
+            "library_count": request.app.state.library.count(),
+            "uptime": float(status.get("uptime") or 0.0),
+        }
+
+    @app.post("/api/jobs")
+    async def create_job(request: Request) -> Any:
+        try:
+            form = await request.form()
+        except Exception as exc:
+            logger.warning("could not parse the job form: %s", exc)
+            return _error_response(400, "invalid_image", "could not parse the multipart form")
+        try:
+            current_settings = request.app.state.settings
+            current_service = request.app.state.service
+            demo = _truthy(_form_value(form, "demo"))
+
+            default_max = min(DEFAULT_MAX_TOKENS, int(current_settings.max_tokens))
+            temperature = _parse_float(_form_value(form, "temperature"), 0.2)
+            max_tokens = _parse_int(_form_value(form, "max_tokens"), default_max)
+            max_tokens = min(max_tokens, int(current_settings.max_tokens))
+            if max_tokens < 1:
+                max_tokens = 1
+            seed = _parse_optional_int(_form_value(form, "seed"))
+            params = _make_params(temperature, max_tokens, seed)
+
+            status = _status(current_service)
+            if not demo and not bool(status.get("real")):
+                return _error_response(
+                    503,
+                    "model_unavailable",
+                    "the model is not loaded",
+                    detail=_model_detail(status),
+                )
+            if bool(status.get("busy")):
+                return _error_response(409, "busy", "another job is already running")
+
+            prepared = None
+            source_png = None
+            if not demo:
+                upload = form.get("image")
+                if not isinstance(upload, UploadFile):
+                    return _error_response(400, "invalid_image", "an image file is required")
+                max_bytes = max(0, int(current_settings.max_upload_mb)) * 1024 * 1024
+                data = await upload.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    return _error_response(
+                        413,
+                        "image_too_large",
+                        f"image exceeds the {current_settings.max_upload_mb} MB upload limit",
+                    )
+                if not data:
+                    return _error_response(400, "invalid_image", "the uploaded image is empty")
+
+                try:
+                    prepared = await _preprocess_upload(data)
+                except UploadRejected as exc:
+                    return _error_response(exc.status_code, exc.code, exc.message)
+
+                fallback = getattr(prepared, "png", None)
+                source_png = await run_in_threadpool(_library_source, data, fallback)
+            else:
+                demo_source = current_settings.fixtures_dir / "demo" / "source.png"
+                if demo_source.is_file():
+                    source_png = await run_in_threadpool(demo_source.read_bytes)
+
+            try:
+                handle = current_service.start_job(prepared, params, source_png, demo=demo)
+            except Exception as exc:
+                if _is_busy_error(exc):
+                    return _error_response(409, "busy", "another job is already running")
+                if _is_backend_unavailable_error(exc):
+                    return _error_response(
+                        503,
+                        "model_unavailable",
+                        str(exc) or "the model is not ready",
+                        detail=str(exc),
+                    )
+                logger.exception("could not start job")
+                return _error_response(500, "internal", f"could not start job: {exc}")
+
+            return StreamingResponse(
+                job_stream(request, current_service, handle),
+                media_type="text/event-stream",
+                headers=dict(SSE_HEADERS),
+            )
+        finally:
+            await form.close()
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    async def cancel_job(job_id: str, request: Request) -> Any:
+        try:
+            cancelled = bool(request.app.state.service.cancel(job_id))
+        except Exception:
+            logger.exception("could not cancel job %s", job_id)
+            cancelled = False
+        if not cancelled:
+            return _not_found("job not found")
+        return {"ok": True}
+
+    @app.get("/api/jobs/{job_id}")
+    async def get_job(job_id: str, request: Request) -> Any:
+        snapshot = request.app.state.service.get_job(job_id)
+        if snapshot is None:
+            return _not_found("job not found")
+        return _jsonable(snapshot)
+
+    @app.get("/api/demo/source")
+    async def demo_source(request: Request) -> Any:
+        source = request.app.state.settings.fixtures_dir / "demo" / "source.png"
+        if not source.is_file():
+            return _not_found("demo source image not found")
+        return FileResponse(
+            source, media_type="image/png", headers={"Cache-Control": "no-store"}
+        )
+
+    @app.get("/api/library")
+    async def list_library(request: Request) -> dict[str, Any]:
+        return {"items": request.app.state.library.list()}
+
+    @app.get("/api/library/{library_id}/svg")
+    async def library_svg(library_id: str, request: Request) -> Any:
+        path = request.app.state.library.svg_path(library_id)
+        if path is None:
+            return _not_found("library item not found")
+        return FileResponse(path, media_type="image/svg+xml")
+
+    @app.get("/api/library/{library_id}/source")
+    async def library_source(library_id: str, request: Request) -> Any:
+        path = request.app.state.library.source_path(library_id)
+        if path is None:
+            return _not_found("library source not found")
+        return FileResponse(path, media_type="image/png")
+
+    @app.delete("/api/library/{library_id}")
+    async def delete_library_item(library_id: str, request: Request) -> Any:
+        if not request.app.state.library.delete(library_id):
+            return _not_found("library item not found")
+        return {"ok": True}
+
+    # -- Web client --------------------------------------------------------
+
+    @app.get("/", include_in_schema=False)
+    async def index() -> Any:
+        return _index_response(settings)
+
+    if settings.web_dir.is_dir():
+        app.mount("/static", StaticFiles(directory=str(settings.web_dir)), name="static")
+    else:
+
+        @app.get("/static/{path:path}", include_in_schema=False)
+        async def static_missing(path: str) -> Any:
+            return PlainTextResponse(
+                WEB_ASSETS_MISSING, status_code=503, headers={"Cache-Control": "no-store"}
+            )
+
+    return app

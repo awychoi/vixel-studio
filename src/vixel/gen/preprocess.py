@@ -1,0 +1,170 @@
+"""Image preparation for the generation core.
+
+Every uploaded image is normalised to the single canvas Unlimited-SVG was
+trained on: a 2048x2048 RGB PNG, letterboxed on the grey (127,127,127)
+background with Pillow's bicubic resize.
+
+The prepared PNG bytes are the identity of the image: the SHA-256 digest is
+both the vision-cache key used by the MLX backend and the ``source_sha256``
+carried through the event protocol / library metadata.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import logging
+
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from .base import PreparedImage
+
+logger = logging.getLogger(__name__)
+
+# Pillow's decompression-bomb guard. Reject anything larger than this many
+# pixels before decoding the raster data (the header still has to be parsed).
+MAX_IMAGE_PIXELS = 80_000_000
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+
+TARGET_SIZE = (2048, 2048)
+PAD_COLOR = (127, 127, 127)
+
+# Formats we are willing to normalise. Pillow identifies a few exotic formats
+# we do not want to feed through the studio; report those as unsupported.
+SUPPORTED_FORMATS = frozenset(
+    {
+        "PNG",
+        "JPEG",
+        "MPO",
+        "WEBP",
+        "GIF",
+        "BMP",
+        "TIFF",
+        "ICO",
+        "PPM",
+        "TGA",
+        # Only usable when the optional pillow-heif opener was registered above.
+        "HEIC",
+        "HEIF",
+    }
+)
+
+# Optional HEIC/HEIF support (common for iPhone photos). Never required.
+try:  # pragma: no cover - depends on the optional package being installed
+    import pillow_heif  # type: ignore[import-not-found]
+
+    pillow_heif.register_heif_opener()
+except Exception:  # noqa: BLE001 - optional dependency must never be fatal
+    pass
+
+
+class PreprocessError(ValueError):
+    """Raised when an upload cannot be turned into a model-ready canvas.
+
+    ``code`` matches one of the protocol error codes (``invalid_image``,
+    ``unsupported_format``, ``image_too_large``, ``internal``).
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _too_large(width: int, height: int) -> PreprocessError:
+    return PreprocessError(
+        "image_too_large",
+        f"image is too large: {width}x{height} exceeds the {MAX_IMAGE_PIXELS:,}-pixel limit",
+    )
+
+
+def _has_transparency(img: Image.Image) -> bool:
+    """True when the image carries an alpha channel or a ``transparency`` key.
+
+    Palette images (``P``) report transparency through ``img.info`` rather than
+    through their mode, so checking the mode alone is not enough.
+    """
+    if img.mode in ("RGBA", "LA", "PA", "RGBa", "La"):
+        return True
+    return "transparency" in img.info
+
+
+def _flatten_on_white(img: Image.Image) -> Image.Image:
+    """Composite any transparency over solid white and return an RGB image."""
+    rgba = img.convert("RGBA")
+    background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+    background.alpha_composite(rgba)
+    return background.convert("RGB")
+
+
+def preprocess_image(data: bytes) -> PreparedImage:
+    """Normalise arbitrary image bytes into the 2048x2048 RGB model canvas.
+
+    Raises :class:`PreprocessError` with a protocol error code. The caller
+    enforces the raw upload byte cap before calling this function.
+    """
+    if not data:
+        raise PreprocessError("invalid_image", "empty image data")
+
+    try:
+        with Image.open(io.BytesIO(data)) as opened:
+            fmt = (opened.format or "").upper()
+            if fmt not in SUPPORTED_FORMATS:
+                raise PreprocessError(
+                    "unsupported_format",
+                    f"unsupported image format: {fmt or 'unknown'}",
+                )
+
+            original_width, original_height = opened.size
+            if original_width <= 0 or original_height <= 0:
+                raise PreprocessError("invalid_image", "image has no usable dimensions")
+            if original_width * original_height > MAX_IMAGE_PIXELS:
+                raise _too_large(original_width, original_height)
+
+            # Force decoding while the context manager can still clean up.
+            opened.load()
+            img = ImageOps.exif_transpose(opened)
+            if img is None:  # pragma: no cover - Pillow always returns an image
+                img = opened
+            if img.width * img.height > MAX_IMAGE_PIXELS:
+                raise _too_large(img.width, img.height)
+
+            if _has_transparency(img):
+                rgb = _flatten_on_white(img)
+            else:
+                rgb = img.convert("RGB")
+
+        canvas = ImageOps.pad(
+            rgb,
+            TARGET_SIZE,
+            method=Image.Resampling.BICUBIC,
+            color=PAD_COLOR,
+        )
+        if canvas.mode != "RGB":  # pragma: no cover - convert above guarantees RGB
+            canvas = canvas.convert("RGB")
+
+        buffer = io.BytesIO()
+        canvas.save(buffer, format="PNG")
+        png = buffer.getvalue()
+        digest = hashlib.sha256(png).hexdigest()
+        return PreparedImage(
+            png=png,
+            sha256=digest,
+            width=canvas.width,
+            height=canvas.height,
+            original_width=original_width,
+            original_height=original_height,
+        )
+    except PreprocessError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise PreprocessError("image_too_large", f"image is too large: {exc}") from exc
+    except UnidentifiedImageError as exc:
+        raise PreprocessError("invalid_image", "could not identify image format") from exc
+    except (OSError, ValueError) as exc:
+        # Pillow raises OSError for truncated/corrupt data and ValueError for a
+        # few malformed headers; both are a bad upload rather than a bug.
+        raise PreprocessError("invalid_image", f"could not decode image: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - convert unexpected failures to a code
+        logger.exception("unexpected error while preprocessing an image")
+        raise PreprocessError("internal", f"image preprocessing failed: {exc}") from exc

@@ -1,0 +1,650 @@
+"""MLX backend for Baidu Unlimited-SVG.
+
+Nothing here imports ``mlx`` or ``mlx_vlm`` at module import time: the studio
+must boot (and demo mode must work) on a machine where MLX is absent or the
+checkpoint is not downloaded. Loading happens lazily in :meth:`MLXBackend.load`.
+
+The checkpoint ships ``unlimited_svg_mlx.py``, a proven runner for this exact
+8-bit affine checkpoint. We follow that path rather than ``mlx_vlm``'s generic
+``stream_generate``:
+
+1. Patch DeepSeek-OCR SAM attention to build its relative-position bias a few
+   rows at a time; the stock layer materialises heads x 16384 x 16384 bias at
+   2048 px and OOMs.
+2. Cast the SAM encoder, vision encoder and projector to float32.
+3. Prefill exactly as the runner does::
+
+       inputs = processor(text="<image> SVG:", images=[pil_image],
+                          inference_mode=False, image_size=2048,
+                          base_size=2048, cropping=False)
+       pixels = mx.array(np.asarray(pil_image, np.float32) / 127.5 - 1.0)
+       pixels = pixels.transpose(2, 0, 1)[None]
+       embeds = model.get_input_embeddings(
+           inputs["input_ids"],
+           [inputs["images"][0], pixels],
+           inputs["images_spatial_crop"],
+           inputs["images_seq_mask"],
+       ).inputs_embeds
+       cache = [KVCache() for _ in model.language_model.layers]
+       logits = model.language_model(
+           inputs["input_ids"], inputs_embeds=embeds, cache=cache
+       ).logits[:, -1]
+
+4. Decode greedily (``temperature == 0``) or with categorical sampling, EOS 1,
+   emitting text deltas through an incremental detokeniser.
+
+The prefill embeddings are optionally cached under ``cache_dir/<sha256>.safetensors``
+so a repeat of the same image skips the 3-4 s vision encode. Set
+``VIXEL_VISION_CACHE=0`` to disable.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import os
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+from .base import BackendUnavailable, GenChunk, GenerationParams, PreparedImage
+
+logger = logging.getLogger(__name__)
+
+SIZE = 2048
+PROMPT = "<image> SVG:"
+EOS_ID = 1
+SAM_ROWS = 8
+EXPECTED_VISION_TOKENS = 1024
+FETCH_COMMAND = "uv run vixel fetch-model"
+CACHE_ENV = "VIXEL_VISION_CACHE"
+
+_stock_sam_attention: Any | None = None
+_sam_patch_lock = threading.Lock()
+
+_LAYOUT_HINT = (
+    "the installed mlx-vlm does not match the Unlimited-SVG checkpoint; "
+    "use mlx-vlm 0.8.x (see docs/MODEL.md) or re-run the vendored checkpoint runner"
+)
+
+
+# --------------------------------------------------------------------------
+# Incremental detokenisation
+# --------------------------------------------------------------------------
+
+
+class IncrementalDetokenizer:
+    """Detokenise a growing token stream without re-decoding the whole prefix.
+
+    Decoding the full id list after every token is O(n²) and gets expensive for
+    a 20k-token SVG. Instead we decode a bounded window of the most recent ids
+    and emit only the new text. When the window slides, the fresh decode might
+    not literally start with the previous one, so the new suffix is found by
+    matching the longest suffix of the already-emitted text that is a prefix of
+    the window decode.
+    """
+
+    def __init__(self, tokenizer: Any, window: int = 32) -> None:
+        self._tokenizer = tokenizer
+        self._window = max(2, int(window))
+        self._ids: list[int] = []
+        self._emitted = ""
+
+    @property
+    def text(self) -> str:
+        return self._emitted
+
+    def push(self, token_id: int) -> str:
+        token_id = int(token_id)
+        # Decode the token ids that will still be in the window after the push
+        # (dropping the oldest one if the window is full). That text is exactly
+        # the prefix of the fresh window decode, even when consecutive tokens
+        # decode to identical text.
+        previous_ids = self._ids[-self._window :]
+        if len(previous_ids) == self._window:
+            prefix_ids = previous_ids[1:]
+        else:
+            prefix_ids = previous_ids
+        prefix = self._decode(prefix_ids) if prefix_ids else ""
+
+        self._ids.append(token_id)
+        tail = self._decode(self._ids[-self._window :])
+        if tail.startswith(prefix):
+            delta = tail[len(prefix) :]
+        else:
+            # Tokenizers with sequence-boundary normalisation can re-render the
+            # retained prefix; fall back to the overlap with emitted text.
+            delta = self._overlap_delta(tail)
+        self._emitted += delta
+        return delta
+
+    def _decode(self, ids: list[int]) -> str:
+        text = self._tokenizer.decode(ids)
+        return text if isinstance(text, str) else str(text)
+
+    def _overlap_delta(self, tail: str) -> str:
+        if not tail:
+            return ""
+        if not self._emitted:
+            return tail
+        # The common case is that the window grew by one token, so the first
+        # candidate overlaps almost completely and the loop exits immediately.
+        limit = min(len(tail), len(self._emitted))
+        for size in range(limit, 0, -1):
+            if self._emitted.endswith(tail[:size]):
+                return tail[size:]
+        return tail
+
+
+# --------------------------------------------------------------------------
+# SAM attention patch (vendored from the checkpoint's unlimited_svg_mlx.py)
+# --------------------------------------------------------------------------
+
+
+def _patch_sam_attention(sam: Any) -> None:
+    """Install the chunked SAM attention once per process.
+
+    Adapted from ``models/Unlimited-SVG-8bit/unlimited_svg_mlx.py`` (the
+    runner shipped with Baidu's Unlimited-SVG MLX checkpoint). The stock layer
+    builds heads x N x N relative-position bias values at once (N = 16,384 at
+    2048 px), which needs several GB; this version computes the same result
+    eight query rows at a time.
+    """
+    global _stock_sam_attention
+
+    with _sam_patch_lock:
+        attention = getattr(sam, "Attention", None)
+        if attention is None:
+            raise BackendUnavailable(f"mlx-vlm is missing deepseekocr SAM support; {_LAYOUT_HINT}")
+        if getattr(attention, "_vixel_patched", False):
+            return
+        _stock_sam_attention = attention.__call__
+
+        def sam_global_attention(self, x):
+            import mlx.core as mx
+
+            batch, height, width, _ = x.shape
+            num_tokens = height * width
+            if not self.use_rel_pos or num_tokens <= 4096:
+                return _stock_sam_attention(self, x)
+
+            heads = self.num_heads
+            qkv = self.qkv(x).reshape(batch, num_tokens, 3, heads, -1).transpose(
+                2, 0, 3, 1, 4
+            )
+            q, k, v = qkv[0], qkv[1], qkv[2]
+            dim = q.shape[-1]
+            rel_h = sam.get_rel_pos(height, height, self.rel_pos_h)
+            rel_w = sam.get_rel_pos(width, width, self.rel_pos_w)
+            grid = q.reshape(batch, heads, height, width, dim)
+            out = []
+            for top in range(0, height, SAM_ROWS):
+                rows = grid[:, :, top : top + SAM_ROWS]
+                n = rows.shape[2]
+                bias_h = mx.einsum("bnhwc,hkc->bnhwk", rows, rel_h[top : top + n])
+                bias_w = mx.einsum("bnhwc,wkc->bnhwk", rows, rel_w)
+                bias = (bias_h[..., :, None] + bias_w[..., None, :]).reshape(
+                    batch, heads, n * width, num_tokens
+                )
+                part = mx.fast.scaled_dot_product_attention(
+                    rows.reshape(batch, heads, n * width, dim),
+                    k,
+                    v,
+                    scale=self.scale,
+                    mask=bias.astype(q.dtype),
+                )
+                mx.eval(part)
+                out.append(part)
+            y = mx.concatenate(out, axis=2)
+            y = y.reshape(batch, heads, height, width, dim).transpose(0, 2, 3, 1, 4)
+            y = y.reshape(batch, height, width, -1)
+            return self.proj(y)
+
+        attention.__call__ = sam_global_attention
+        attention._vixel_patched = True
+        logger.debug("patched DeepSeek-OCR SAM attention with the chunked implementation")
+
+
+# --------------------------------------------------------------------------
+# Backend
+# --------------------------------------------------------------------------
+
+
+class MLXBackend:
+    """Lazy wrapper around an MLX Unlimited-SVG checkpoint."""
+
+    id = "mlx"
+
+    def __init__(self, model_dir: Path, cache_dir: Path) -> None:
+        self.model_dir = Path(model_dir)
+        self.cache_dir = Path(cache_dir)
+        self._model: Any | None = None
+        self._processor: Any | None = None
+        self._config: Any | None = None
+        self._model_path: Path | None = None
+        self._loaded = False
+        self._error: str | None = None
+        self.last_vision_tokens: int | None = None
+        self.last_prompt_tokens: int | None = None
+        self.warning: str | None = None
+
+    # ---------------------------------------------------------------- loading
+
+    def _resolve_checkpoint(self) -> Path:
+        """Find a converted checkpoint (exact directory or first child)."""
+        root = self.model_dir
+        if root.is_dir():
+            if (root / "config.json").is_file() and any(root.glob("*.safetensors")):
+                return root
+            for child in sorted(root.iterdir()):
+                if not child.is_dir():
+                    continue
+                if (child / "config.json").is_file() and any(child.glob("*.safetensors")):
+                    return child
+        raise BackendUnavailable(
+            f"no MLX checkpoint found under {root} "
+            f"(expected a directory with config.json and *.safetensors); "
+            f"download the model with `{FETCH_COMMAND}`"
+        )
+
+    def load(self) -> None:
+        """Resolve, validate, patch and load the checkpoint."""
+        if self._loaded and self.ready():
+            return
+        path = self._resolve_checkpoint()
+        try:
+            import mlx.core as mx
+            import mlx_vlm
+            from mlx.utils import tree_map
+            from mlx_vlm.models.cache import KVCache
+            from mlx_vlm.models.deepseekocr import sam
+
+            loaded = mlx_vlm.load(str(path))
+            if isinstance(loaded, tuple) and len(loaded) >= 2:
+                model, processor = loaded[0], loaded[1]
+                config = loaded[2] if len(loaded) > 2 else getattr(model, "config", None)
+            else:
+                model = loaded
+                processor = getattr(loaded, "processor", None)
+                config = getattr(model, "config", None)
+
+            if processor is None or not hasattr(processor, "tokenizer"):
+                raise BackendUnavailable(f"mlx_vlm.load() returned no processor/tokenizer; {_LAYOUT_HINT}")
+            for name in (
+                "sam_model",
+                "vision_model",
+                "projector",
+                "language_model",
+                "get_input_embeddings",
+            ):
+                if not hasattr(model, name):
+                    raise BackendUnavailable(
+                        f"checkpoint is missing model.{name}; {_LAYOUT_HINT}"
+                    )
+            if not hasattr(model.language_model, "layers"):
+                raise BackendUnavailable(
+                    f"checkpoint language_model has no .layers; {_LAYOUT_HINT}"
+                )
+
+            _patch_sam_attention(sam)
+            # The runner runs the vision stack in float32; the quantized
+            # language model stays as converted.
+            for name in ("sam_model", "vision_model", "projector"):
+                part = getattr(model, name)
+                part.update(tree_map(lambda p: p.astype(mx.float32), part.parameters()))
+
+            if config is None:
+                try:
+                    from mlx_vlm.utils import load_config
+
+                    config = load_config(str(path))
+                except Exception:  # noqa: BLE001 - config is informational only
+                    logger.debug("could not load model config from %s", path, exc_info=True)
+                    config = {}
+
+            self._model = model
+            self._processor = processor
+            self._config = config
+            self._model_path = path
+            self._kv_cache_cls = KVCache
+            self._loaded = True
+            self._error = None
+            logger.info("loaded MLX model from %s", path)
+        except BackendUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 - translate every load failure
+            self._error = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            self._loaded = False
+            self._model = None
+            self._processor = None
+            raise BackendUnavailable(
+                f"could not load MLX model from {path}: {self._error}"
+            ) from exc
+
+    # ----------------------------------------------------------------- status
+
+    def ready(self) -> bool:
+        return self._loaded and self._model is not None and self._processor is not None
+
+    def describe(self) -> dict:
+        data: dict[str, Any] = {
+            "id": self.id,
+            "model": self._model_path.name if self._model_path else self.model_dir.name,
+            "path": str(self._model_path or self.model_dir),
+            "loaded": self.ready(),
+            "embedding_cache": self._cache_enabled(),
+        }
+        if self.last_vision_tokens is not None:
+            data["vision_tokens"] = self.last_vision_tokens
+        if self.warning:
+            data["warning"] = self.warning
+        if self._error:
+            data["error"] = self._error
+        return data
+
+    # ------------------------------------------------------------- generation
+
+    def generate(
+        self,
+        image: PreparedImage | None,
+        params: GenerationParams,
+        cancel: threading.Event,
+    ) -> Iterator[GenChunk]:
+        if image is None:
+            raise BackendUnavailable("this backend requires an image")
+        if not self.ready():
+            detail = f": {self._error}" if self._error else ""
+            raise BackendUnavailable(f"MLX model is not loaded{detail}")
+        if cancel.is_set():
+            return
+
+        try:
+            import mlx.core as mx
+            import numpy as np
+        except Exception as exc:  # noqa: BLE001 - package missing despite load()
+            raise BackendUnavailable(f"mlx/numpy import failed: {exc}") from exc
+
+        if params.seed is not None:
+            try:
+                mx.random.seed(int(params.seed))
+            except Exception:  # noqa: BLE001 - seeding is best effort
+                logger.debug("could not seed mlx random generator", exc_info=True)
+
+        kv_cache: list[Any] | None = None
+        logits: Any | None = None
+        try:
+            embeds, input_ids, vision_tokens, cache_hit = self._prepare_inputs(image, mx, np)
+            prompt_tokens = self._sequence_length(input_ids)
+            self._record_vision(vision_tokens, prompt_tokens)
+            if cancel.is_set():
+                return
+
+            try:
+                kv_cache = [self._kv_cache_cls() for _ in self._model.language_model.layers]
+                logits = self._model.language_model(
+                    input_ids, inputs_embeds=embeds, cache=kv_cache
+                ).logits[:, -1]
+            except AttributeError as exc:
+                raise BackendUnavailable(
+                    f"checkpoint prefill failed (missing attribute: {exc}); {_LAYOUT_HINT}"
+                ) from exc
+
+            detokenizer = IncrementalDetokenizer(self._processor.tokenizer)
+            first = True
+            for _ in range(max(0, int(params.max_tokens))):
+                if cancel.is_set():
+                    return
+                try:
+                    if params.temperature > 0:
+                        token = mx.random.categorical(
+                            logits.astype(mx.float32) / float(params.temperature)
+                        )
+                    else:
+                        token = mx.argmax(logits, axis=-1)
+                    mx.eval(token)
+                    token_id = int(token.item())
+                except Exception as exc:  # noqa: BLE001 - surface a useful message
+                    raise RuntimeError(f"MLX sampling failed: {exc}") from exc
+                if token_id == EOS_ID:
+                    return
+
+                delta = detokenizer.push(token_id)
+                meta: dict[str, Any] = {}
+                if first:
+                    meta = {
+                        "prompt_tokens": prompt_tokens,
+                        "vision_tokens": vision_tokens,
+                        "cache_hit": cache_hit,
+                    }
+                yield GenChunk(text=delta, tokens=1, first=first, meta=meta)
+                first = False
+                if cancel.is_set():
+                    return
+                try:
+                    logits = self._model.language_model(token[None], cache=kv_cache).logits[:, -1]
+                except AttributeError as exc:
+                    raise BackendUnavailable(
+                        f"checkpoint decode failed (missing attribute: {exc}); {_LAYOUT_HINT}"
+                    ) from exc
+        finally:
+            # Drop the KV cache (which can be several GB) before returning to
+            # the worker, whether we finished, cancelled or raised.
+            kv_cache = None
+            logits = None
+            embeds = None
+            try:
+                mx.clear_cache()
+            except Exception:  # noqa: BLE001 - cleanup must not mask errors
+                logger.debug("mx.clear_cache() failed", exc_info=True)
+
+    # -------------------------------------------------------------- prefill
+
+    def _prepare_inputs(
+        self,
+        image: PreparedImage,
+        mx: Any,
+        np: Any,
+    ) -> tuple[Any, Any, int | None, bool]:
+        """Return (inputs_embeds, input_ids, vision_tokens, cache_hit)."""
+        cache_path = self.cache_dir / f"{image.sha256}.safetensors"
+        if self._cache_enabled():
+            hit = self._load_cached_embeddings(cache_path, mx, np)
+            if hit is not None:
+                embeds, input_ids, mask, cached_vision = hit
+                vision_tokens = (
+                    cached_vision
+                    if cached_vision is not None
+                    else self._vision_tokens(None, mask, np)
+                )
+                logger.debug("vision embedding cache hit for %s", image.sha256)
+                return embeds, input_ids, vision_tokens, True
+            logger.debug("vision embedding cache miss for %s", image.sha256)
+
+        pil_image = self._pil_image(image)
+        try:
+            inputs = self._processor(
+                text=PROMPT,
+                images=[pil_image],
+                inference_mode=False,
+                image_size=SIZE,
+                base_size=SIZE,
+                cropping=False,
+            )
+        except TypeError as exc:
+            raise BackendUnavailable(
+                f"processor call rejected the checkpoint arguments: {exc}; {_LAYOUT_HINT}"
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise BackendUnavailable(f"image preprocessing failed: {exc}") from exc
+
+        try:
+            pixels = mx.array(np.asarray(pil_image, dtype=np.float32) / 127.5 - 1.0)
+            pixels = pixels.transpose(2, 0, 1)[None]
+            input_ids = inputs["input_ids"]
+            mask = inputs["images_seq_mask"]
+            embeds = self._model.get_input_embeddings(
+                input_ids,
+                [inputs["images"][0], pixels],
+                inputs["images_spatial_crop"],
+                mask,
+            ).inputs_embeds
+            mx.eval(embeds)
+        except KeyError as exc:
+            raise BackendUnavailable(
+                f"processor output is missing {exc}; {_LAYOUT_HINT}"
+            ) from exc
+        except AttributeError as exc:
+            raise BackendUnavailable(
+                f"vision embedding failed (missing attribute: {exc}); {_LAYOUT_HINT}"
+            ) from exc
+
+        vision_tokens = self._vision_tokens(inputs, mask, np)
+        if self._cache_enabled():
+            self._save_cached_embeddings(
+                cache_path, embeds, input_ids, mask, vision_tokens, mx
+            )
+        return embeds, input_ids, vision_tokens, False
+
+    def _pil_image(self, image: PreparedImage) -> Any:
+        """Open the *exact* prepared canvas the processor/cache key describe."""
+        from PIL import Image
+
+        with Image.open(io.BytesIO(image.png)) as opened:
+            opened.load()
+            return opened.convert("RGB")
+
+    @staticmethod
+    def _sequence_length(input_ids: Any) -> int:
+        try:
+            return int(input_ids.shape[-1])
+        except Exception:  # noqa: BLE001 - token count is descriptive only
+            return 0
+
+    @staticmethod
+    def _vision_tokens(inputs: Any, mask: Any, np: Any) -> int | None:
+        """Return visual feature tokens, excluding row/view separators.
+
+        DeepSeek-OCR marks ``images_seq_mask`` for the separators as well, so a
+        2048 px image has 1024 visual tokens but 1057 masked positions
+        (32*32 patches + 32 row separators + 1 view separator). The processor
+        reports the real count in ``num_image_tokens``; prefer it and keep the
+        mask sum only as a fallback.
+        """
+        raw: Any = None
+        try:
+            raw = inputs["num_image_tokens"]
+        except (KeyError, TypeError, IndexError):
+            raw = None
+        if isinstance(raw, (int, float)):
+            return int(raw)
+        if isinstance(raw, (list, tuple)):
+            try:
+                return sum(int(value) for value in raw)
+            except (TypeError, ValueError):
+                pass
+        if raw is not None and np is not None:
+            try:
+                return int(np.asarray(raw).sum())
+            except Exception:  # noqa: BLE001 - warning is best effort
+                pass
+        if np is None:
+            return None
+        try:
+            return int(np.asarray(mask).sum())
+        except Exception:  # noqa: BLE001 - warning is best effort
+            return None
+
+    def _record_vision(self, vision_tokens: int | None, prompt_tokens: int) -> None:
+        self.last_vision_tokens = vision_tokens
+        self.last_prompt_tokens = prompt_tokens or None
+        if vision_tokens is not None:
+            if vision_tokens != EXPECTED_VISION_TOKENS:
+                self.warning = (
+                    f"vision prefix encoded {vision_tokens} tokens; expected "
+                    f"{EXPECTED_VISION_TOKENS}"
+                )
+            else:
+                self.warning = None
+        elif prompt_tokens and prompt_tokens < 1000:
+            self.warning = (
+                f"prompt has only {prompt_tokens} tokens; expected a "
+                f"{EXPECTED_VISION_TOKENS}-token vision prefix"
+            )
+        else:
+            self.warning = None
+
+    # -------------------------------------------------------------- cache
+
+    @staticmethod
+    def _cache_enabled() -> bool:
+        return os.environ.get(CACHE_ENV, "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
+
+    def _load_cached_embeddings(
+        self, path: Path, mx: Any, np: Any
+    ) -> tuple[Any, Any, Any, int | None] | None:
+        if not path.is_file():
+            return None
+        try:
+            data = mx.load(str(path))
+            embeds = data["inputs_embeds"]
+            input_ids = data["input_ids"]
+            mask = data["image_seq_mask"]
+            if int(embeds.ndim) != 3 or int(input_ids.ndim) != 2:
+                raise ValueError("unexpected cache tensor rank")
+            if int(embeds.shape[1]) != int(input_ids.shape[1]):
+                raise ValueError("cache embedding/token length mismatch")
+            cached_vision: int | None = None
+            if "num_image_tokens" in data:
+                try:
+                    cached_vision = int(np.asarray(data["num_image_tokens"]).sum())
+                except Exception:  # noqa: BLE001 - older cache format
+                    cached_vision = None
+            return embeds, input_ids, mask, cached_vision
+        except Exception:  # noqa: BLE001 - a corrupt cache is simply a miss
+            logger.debug("ignoring invalid embedding cache %s", path, exc_info=True)
+            return None
+
+    def _save_cached_embeddings(
+        self,
+        path: Path,
+        embeds: Any,
+        input_ids: Any,
+        mask: Any,
+        vision_tokens: int | None,
+        mx: Any,
+    ) -> None:
+        save = getattr(mx, "save_safetensors", None)
+        if save is None:
+            logger.debug("mlx.core.save_safetensors is unavailable; not caching embeddings")
+            return
+        # mx.save_safetensors appends ".safetensors" when the filename does not
+        # already end with it, so the temp file must carry the real extension
+        # before it is atomically renamed into place.
+        tmp = path.with_name(f"{path.stem}.tmp.safetensors")
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            save(
+                str(tmp),
+                {
+                    "inputs_embeds": mx.array(embeds).astype(mx.bfloat16),
+                    "input_ids": mx.array(input_ids).astype(mx.int32),
+                    "image_seq_mask": mx.array(mask).astype(mx.int32),
+                    "num_image_tokens": mx.array(
+                        [int(vision_tokens or 0)], dtype=mx.int32
+                    ),
+                },
+            )
+            tmp.replace(path)
+            logger.debug("cached vision embeddings at %s", path)
+        except Exception:  # noqa: BLE001 - caching must never break generation
+            logger.debug("could not write embedding cache %s", path, exc_info=True)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass

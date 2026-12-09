@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "generated_by": "tools/fetch_model.py and tools/convert_model.py; this checked-in file is the public template, while local conversions write models/manifest.json (gitignored) with checksums",
+  "upstream": {
+    "repo": "baidu/Unlimited-SVG",
+    "license": "MIT",
+    "release": "2026-12-01",
+    "commit": null,
+    "note": "Upstream commit is intentionally unpinned until a reproducible conversion pins one; pass --revision to tools/convert_model.py to record it. MIT permits commercial use; keep the upstream copyright and license notice when redistributing weights."
+  },
+  "model": {
+    "repo": "Xylolabs/Unlimited-SVG-MLX-8bit",
+    "revision": null,
+    "dtype": "bfloat16",
+    "bits": 8,
+    "params": 3336106240,
+    "vision_tokens": 1024,
+    "canvas": 2048,
+    "prompt": "<image> SVG:"
+  },
+  "runtime": {
+    "python": ">=3.11",
+    "mlx_vlm": ">=0.8.4,<0.9",
+    "mlx": null
+  },
+  "files": {}
+}
