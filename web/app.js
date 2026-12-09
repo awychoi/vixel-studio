@@ -4,13 +4,31 @@
  * same-origin: /api and /static only. No frameworks, no build step.
  */
 
-import { coalesceGrows, fmt, parseSse } from './lib.js';
+import {
+  applyConversionEvent,
+  coalesceGrows,
+  conversionErrorCopy,
+  conversionPhaseIndex,
+  conversionPhaseLabel,
+  conversionStepState,
+  fmt,
+  generationGate,
+  initialConversionState,
+  modelChipFromHealth,
+  modelConvertFailureCopy,
+  modelName,
+  modelSelectFailureCopy,
+  parseSse,
+  renderModelList,
+} from './lib.js';
 import { createLiveSvg } from './live.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const MAX_CODE_CHARS = 400_000;
+const MAX_CONVERT_LOG_CHARS = 200_000;
 const OPS_PER_FRAME = 400;
 const HEALTH_MS = 3000;
+const MODELS_POLL_MS = 4000;
 const MAX_UPLOAD_BYTES = 30 * 1024 * 1024;
 const PHASE_ORDER = ['encoding', 'prefill', 'streaming', 'validating'];
 const PHASE_LABELS = {
@@ -22,7 +40,7 @@ const PHASE_LABELS = {
 const ERROR_COPY = {
   invalid_image: 'That file could not be read as an image.',
   image_too_large: 'The image is too large for the trace canvas.',
-  unsupported_format: 'That image format is not supported. Try PNG, JPG, or WebP.',
+  unsupported_format: 'That image format is not supported. Try PNG, JPG, HEIC, or WebP.',
   busy: 'Another trace is running.',
   model_unavailable: 'The MLX model is not loaded. Run `uv run vixel fetch-model`, then restart.',
   model_load_failed: 'The MLX model failed to load. Check the server log.',
@@ -41,6 +59,7 @@ const dom = {
   backendLabel: byId('backendLabel'),
   modelStatus: byId('modelStatus'),
   demoBtn: byId('demoBtn'),
+  modelsBtn: byId('modelsBtn'),
   libraryBtn: byId('libraryBtn'),
   libraryCount: byId('libraryCount'),
   announcer: byId('announcer'),
@@ -62,6 +81,26 @@ const dom = {
   traceLabel: byId('traceLabel'),
   cancelBtn: byId('cancelBtn'),
   cancelLabel: byId('cancelLabel'),
+  gateNotice: byId('gateNotice'),
+  emptyGateNotice: byId('emptyGateNotice'),
+
+  modelsDialog: byId('modelsDialog'),
+  modelsClose: byId('modelsClose'),
+  modelsList: byId('modelsList'),
+  modelsEmpty: byId('modelsEmpty'),
+  modelsMeta: byId('modelsMeta'),
+  modelsStatus: byId('modelsStatus'),
+  modelsDtypeInputs: Array.from(document.querySelectorAll('input[name="convertDtype"]')),
+  phaseSteps: Array.from(document.querySelectorAll('#phaseSteps .phase-step')),
+  convertBtn: byId('convertBtn'),
+  convertHint: byId('convertHint'),
+  convertProgress: byId('convertProgress'),
+  convertTerminal: byId('convertTerminal'),
+  convertElapsed: byId('convertElapsed'),
+  convertState: byId('convertState'),
+  convertCancelBtn: byId('convertCancelBtn'),
+  convertUseBtn: byId('convertUseBtn'),
+  convertError: byId('convertError'),
 
   stage: byId('stage'),
   phaseLabel: byId('phaseLabel'),
@@ -187,6 +226,25 @@ const state = {
   pendingAutoDemo: false,
   completeUntil: 0,
   completeTimer: null,
+  models: {
+    open: false,
+    loading: false,
+    payload: null,
+    signature: '',
+    error: '',
+    selecting: '',
+    status: '',
+    dtype: 'bfloat16',
+    conversion: initialConversionState(),
+    controller: null,
+    reader: null,
+    ticker: null,
+    startedAt: 0,
+    cancelRequested: false,
+    logChars: 0,
+    pollTimer: null,
+    externalSeenId: '',
+  },
 };
 
 /* ------------------------------------------------------------------ */
@@ -221,6 +279,37 @@ function healthModelReady(health) {
   const modelState = healthModelState(health);
   if (!modelState) return true;
   return ['ready', 'loaded', 'ok', 'running'].includes(modelState);
+}
+
+/** The conversion the UI should reflect: our stream, or one reported by /api/models. */
+function observedConversion() {
+  const payload = state.models.payload;
+  const converting = payload && payload.converting ? payload.converting : null;
+  if (state.models.conversion.status === 'running') return converting || { id: 'conversion' };
+  return converting;
+}
+
+function localConversionRunning() {
+  return state.models.conversion.status === 'running';
+}
+
+function currentGate() {
+  return generationGate({
+    health: state.health,
+    converting: observedConversion(),
+    selecting: Boolean(state.models.selecting),
+  });
+}
+
+/** True while Convert / Use must stay disabled: a trace, conversion, or switch is busy. */
+function modelsBusy() {
+  return Boolean(
+    state.running ||
+      state.externalBusy ||
+      state.models.selecting ||
+      observedConversion() ||
+      ['switching', 'loading'].includes(healthModelState(state.health)),
+  );
 }
 
 function backendLabelFromName(name) {
@@ -461,23 +550,33 @@ function applyHealth(health) {
     dom.backendChip.title = 'Studio server unreachable';
     renderHealthNotice(false);
   } else {
-    dom.backendChip.dataset.state = real ? 'local' : 'demo';
-    dom.backendLabel.textContent = real ? 'MLX · 8-BIT' : 'DEMO';
-    dom.backendChip.title = real
-      ? `Local inference · ${health.backend || 'mlx'}`
-      : 'Demo backend · no model required';
+    const chip = modelChipFromHealth(health, real);
+    dom.backendChip.dataset.state = chip.state;
+    dom.backendLabel.textContent = chip.text;
+    if (real) {
+      const activeName =
+        health.model && health.model.name ? String(health.model.name) : 'active model';
+      dom.backendChip.title = `Local inference · ${health.backend || 'mlx'} · ${activeName}`;
+    } else {
+      dom.backendChip.title = 'Demo backend · no model required';
+    }
 
     const detail = health.model && health.model.detail ? String(health.model.detail) : '';
     const modelState = healthModelState(health);
+    const converting = Boolean(observedConversion());
     dom.modelStatus.dataset.state =
       modelState === 'error' || modelState === 'unavailable' || modelState === 'failed'
         ? 'error'
-        : !real || (modelState && !['ready', 'loaded', 'ok', 'running'].includes(modelState))
+        : !real || converting || (modelState && !['ready', 'loaded', 'ok', 'running'].includes(modelState))
           ? 'warn'
           : 'ok';
 
     if (state.externalBusy) {
       dom.modelStatus.textContent = 'busy · another trace';
+    } else if (converting) {
+      dom.modelStatus.textContent = localConversionRunning()
+        ? 'converting model'
+        : 'converting · other tab';
     } else if (!real) {
       dom.modelStatus.textContent = 'demo engine · no model needed';
     } else if (!modelState || ['ready', 'loaded', 'ok', 'running'].includes(modelState)) {
@@ -497,6 +596,17 @@ function applyHealth(health) {
 
   renderStatus();
   updateControls();
+
+  // A conversion started elsewhere keeps the gate closed; keep polling its
+  // snapshot even after the models dialog closes so the gate can re-open.
+  if (
+    !localConversionRunning() &&
+    state.models.payload &&
+    state.models.payload.converting &&
+    !state.models.loading
+  ) {
+    refreshModels({ silent: true });
+  }
 }
 
 async function refreshHealth() {
@@ -539,7 +649,8 @@ function canTrace() {
       state.image &&
       state.modelReady &&
       !state.running &&
-      !state.externalBusy,
+      !state.externalBusy &&
+      !currentGate().blocked,
   );
 }
 
@@ -548,6 +659,7 @@ function updateControls() {
   const hasImage = Boolean(state.image);
   const hasSvg = Boolean(state.finalSvg);
   const hasCode = Boolean(state.code);
+  const gate = currentGate();
 
   dom.tempRange.disabled = running;
   dom.maxTokens.disabled = running;
@@ -556,13 +668,19 @@ function updateControls() {
   dom.fileInput.disabled = running;
   dom.clearFile.hidden = !hasImage;
   dom.clearFile.disabled = running;
-  dom.demoBtn.disabled = running || !state.online;
-  dom.emptyDemoBtn.disabled = running || !state.online;
+  dom.demoBtn.disabled = running || !state.online || gate.blocked;
+  dom.emptyDemoBtn.disabled = running || !state.online || gate.blocked;
   dom.cancelBtn.hidden = !running;
   dom.cancelBtn.disabled = running ? state.cancelRequested : false;
   dom.cancelLabel.textContent = state.cancelRequested ? 'Cancelling…' : 'Cancel trace';
 
-  dom.traceBtn.disabled = running || !canTrace();
+  const gateShown = gate.blocked && !running;
+  dom.gateNotice.hidden = !gateShown;
+  dom.gateNotice.textContent = gateShown ? gate.reason : '';
+  dom.emptyGateNotice.hidden = !gateShown;
+  dom.emptyGateNotice.textContent = gateShown ? gate.reason : '';
+
+  dom.traceBtn.disabled = running || !canTrace() || gate.blocked;
   dom.traceLabel.textContent = running ? 'Tracing…' : 'Trace image';
 
   dom.downloadSvgBtn.disabled = !hasSvg;
@@ -574,12 +692,15 @@ function updateControls() {
   let reason = 'Start trace (⌘↵)';
   if (running) reason = 'A trace is in progress';
   else if (!state.online) reason = 'Start the studio server to trace';
+  else if (gate.blocked) reason = gate.reason;
   else if (!hasImage) reason = 'Choose an image first';
   else if (!isRealHealth(state.health)) reason = 'Demo engine — use the Demo button, or start the MLX model';
   else if (!state.modelReady) reason = 'The MLX model is not ready yet';
   else if (state.externalBusy) reason = 'Another trace is running';
   dom.traceBtn.title = reason;
   dom.dropzone.title = running ? 'A trace is in progress' : 'Choose an image to trace';
+
+  syncModelsControls();
 }
 
 function setTemperatureFill() {
@@ -836,9 +957,9 @@ function selectFile(file) {
   }
   const type = String(file.type || '').toLowerCase();
   const name = String(file.name || '');
-  const imageByName = /\.(png|jpe?g|webp|gif)$/i.test(name);
+  const imageByName = /\.(png|jpe?g|webp|gif|bmp|tiff?|heic|heif|avif)$/i.test(name);
   if (!type.startsWith('image/') && !imageByName) {
-    toast('error', 'That file is not an image. Choose a PNG, JPG, or WebP.');
+    toast('error', 'That file is not an image. Choose PNG, JPG, HEIC, WebP, GIF, BMP, TIFF, or AVIF.');
     return;
   }
   if (file.size > MAX_UPLOAD_BYTES) {
@@ -1291,7 +1412,10 @@ function handleJobHttpFailure(res) {
     .then((payload) => {
       let message;
       if (isBusy) {
-        message = 'Another trace is running.';
+        message =
+          payload && payload.code === 'converting'
+            ? 'Converting a model — tracing resumes after'
+            : 'Another trace is running.';
       } else if (status === 503) {
         message = 'The MLX model is not loaded. Run `uv run vixel fetch-model`, then restart.';
       } else {
@@ -1306,6 +1430,11 @@ function handleJobHttpFailure(res) {
 
 async function startJob({ demo = false } = {}) {
   if (state.running) return;
+  const gate = currentGate();
+  if (gate.blocked) {
+    toast('warn', gate.reason);
+    return;
+  }
   if (!state.online) {
     toast('error', 'Could not reach the studio server. Start it locally, then try again.');
     refreshHealth();
@@ -1837,6 +1966,674 @@ function cancelJob() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Models dialog                                                       */
+/* ------------------------------------------------------------------ */
+
+function setModelsStatus(text, kind = '') {
+  state.models.status = String(text || '');
+  if (!dom.modelsStatus) return;
+  dom.modelsStatus.textContent = state.models.status;
+  dom.modelsStatus.hidden = !state.models.status;
+  if (kind) dom.modelsStatus.dataset.kind = kind;
+  else delete dom.modelsStatus.dataset.kind;
+}
+
+function mountToastsInDialog() {
+  if (!dom.toasts || !dom.modelsDialog || dom.toasts.parentElement === dom.modelsDialog) return;
+  // A modal <dialog> lives in the top layer, above normal z-index stacking.
+  // Move the live-region stack inside it so conversion toasts stay visible.
+  dom.modelsDialog.append(dom.toasts);
+}
+
+function unmountToastsFromDialog() {
+  if (!dom.toasts || !dom.modelsDialog || dom.toasts.parentElement !== dom.modelsDialog) return;
+  const parent = dom.modelsDialog.parentNode;
+  if (parent) parent.insertBefore(dom.toasts, dom.modelsDialog);
+}
+
+function openModels() {
+  if (!dom.modelsDialog || state.models.open) return;
+  if (state.libraryOpen) setLibraryOpen(false);
+  closeDrawers();
+  state.models.open = true;
+  mountToastsInDialog();
+  dom.modelsBtn.setAttribute('aria-expanded', 'true');
+  setModelsStatus('');
+  try {
+    if (typeof dom.modelsDialog.showModal === 'function') dom.modelsDialog.showModal();
+    else dom.modelsDialog.setAttribute('open', '');
+  } catch {
+    // Very old browsers can define showModal and still refuse. Fall back to
+    // the `open` attribute; Escape is handled by the dialog keydown listener.
+    dom.modelsDialog.setAttribute('open', '');
+  }
+  startModelsPoll();
+  refreshModels();
+  announce('Models dialog opened.');
+}
+
+function closeModels() {
+  if (!dom.modelsDialog || !state.models.open) return;
+  state.models.open = false;
+  dom.modelsBtn.setAttribute('aria-expanded', 'false');
+  stopModelsPoll();
+  try {
+    if (typeof dom.modelsDialog.close === 'function' && dom.modelsDialog.open) {
+      dom.modelsDialog.close();
+    } else {
+      dom.modelsDialog.removeAttribute('open');
+    }
+  } catch {
+    dom.modelsDialog.removeAttribute('open');
+  }
+  unmountToastsFromDialog();
+  dom.modelsBtn.focus();
+}
+
+function startModelsPoll() {
+  stopModelsPoll();
+  state.models.pollTimer = window.setInterval(() => {
+    if (!state.models.open) return;
+    if (localConversionRunning()) return;
+    refreshModels({ silent: true });
+  }, MODELS_POLL_MS);
+}
+
+function stopModelsPoll() {
+  if (state.models.pollTimer !== null) {
+    window.clearInterval(state.models.pollTimer);
+    state.models.pollTimer = null;
+  }
+}
+
+function selectedDtype() {
+  const checked = dom.modelsDtypeInputs.find((input) => input.checked);
+  return checked && checked.value === 'float16' ? 'float16' : 'bfloat16';
+}
+
+async function refreshModels({ silent = false } = {}) {
+  if (!state.models.open && !silent) return;
+  if (state.models.loading) return;
+  state.models.loading = true;
+  if (!silent && dom.modelsMeta) dom.modelsMeta.textContent = 'loading…';
+  try {
+    const res = await fetch('/api/models', {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) throw new Error(`models ${res.status}`);
+    const payload = await res.json();
+    const safe =
+      payload && typeof payload === 'object'
+        ? payload
+        : { items: [], active: '', converting: null };
+    const signature = JSON.stringify(safe);
+    const changed = signature !== state.models.signature;
+    state.models.payload = safe;
+    state.models.signature = signature;
+    state.models.error = '';
+    if (!safe.converting && !localConversionRunning() && state.models.cancelRequested) {
+      state.models.cancelRequested = false;
+      if (state.models.status === 'Cancelling conversion…') setModelsStatus('');
+    }
+    if (changed) renderModels();
+    else {
+      syncModelsMeta();
+      syncModelsControls();
+    }
+  } catch {
+    state.models.error = state.online
+      ? 'Could not load the model list.'
+      : 'The studio server is unreachable.';
+    if (state.models.open) {
+      if (dom.modelsMeta) dom.modelsMeta.textContent = 'unavailable';
+      if (dom.modelsEmpty) {
+        dom.modelsEmpty.hidden = false;
+        dom.modelsEmpty.textContent = state.models.error;
+      }
+      if (dom.modelsList) renderModelList(dom.modelsList, { items: [] }, {});
+    }
+    if (!silent) toast('error', 'The model list could not be loaded.');
+  } finally {
+    state.models.loading = false;
+    syncModelsControls();
+    syncConversionPanel();
+    updateControls();
+  }
+}
+
+function syncModelsMeta() {
+  const payload = state.models.payload || { items: [], active: '', converting: null };
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const active = items.find((item) => item && (item.active === true || item.id === payload.active));
+  const activeLabel = active ? modelName(active) : payload.active ? String(payload.active) : '—';
+  if (dom.modelsMeta) {
+    dom.modelsMeta.textContent = items.length
+      ? `${items.length} checkpoint${items.length === 1 ? '' : 's'} · active ${activeLabel}`
+      : 'empty';
+  }
+  if (dom.modelsEmpty) {
+    dom.modelsEmpty.hidden = items.length > 0 || Boolean(state.models.error);
+    if (items.length === 0 && !state.models.error) {
+      dom.modelsEmpty.textContent = 'No checkpoints found. Convert the official checkpoint below.';
+    }
+  }
+}
+
+function renderModels() {
+  const payload = state.models.payload || { items: [], active: '', converting: null };
+  renderModelList(dom.modelsList, payload, {
+    busy: modelsBusy(),
+    selecting: state.models.selecting,
+    onUse: (id) => selectModel(id),
+  });
+  syncModelsMeta();
+  syncModelsControls();
+  syncConversionPanel();
+}
+
+function syncModelsControls() {
+  if (!dom.convertBtn) return;
+  const busy = modelsBusy();
+  const running = localConversionRunning();
+  const selecting = Boolean(state.models.selecting);
+  const offline = !state.online;
+  const blocked = busy || running || selecting || offline;
+
+  dom.convertBtn.disabled = blocked;
+  dom.convertBtn.textContent = running ? 'Converting…' : 'Convert';
+  dom.convertBtn.title = running
+    ? 'A conversion is already running'
+    : offline
+      ? 'Start the studio server to convert'
+      : blocked
+        ? 'Wait for the current job to finish'
+        : 'Download and convert the official checkpoint';
+  dom.convertHint.textContent = running
+    ? 'Generation pauses while converting'
+    : 'Adds a local model · does not switch it';
+
+  for (const input of dom.modelsDtypeInputs) {
+    input.disabled = busy || running || selecting || offline;
+  }
+
+  dom.convertCancelBtn.disabled = !running || state.models.cancelRequested;
+  dom.convertUseBtn.disabled = busy || selecting || offline;
+
+  if (dom.modelsList) {
+    for (const button of dom.modelsList.querySelectorAll('.model-use')) {
+      const id = button.dataset.modelId || '';
+      button.disabled = offline || busy || selecting || button.dataset.invalid === 'true';
+      button.textContent = selecting && selecting === id ? 'Loading…' : 'Use';
+    }
+  }
+}
+
+function conversionElapsedSeconds() {
+  const observed = state.models.payload && state.models.payload.converting;
+  if (observed) {
+    const started = Number(observed.started);
+    if (Number.isFinite(started) && started > 0) {
+      // The contract shows epoch seconds; accept epoch milliseconds too.
+      const startedSeconds = started > 1e12 ? started / 1000 : started;
+      const now = Date.now() / 1000;
+      if (now >= startedSeconds) return now - startedSeconds;
+    }
+  }
+  if (state.models.startedAt) {
+    return Math.max(0, (performance.now() - state.models.startedAt) / 1000);
+  }
+  return 0;
+}
+
+function ensureConversionTicker() {
+  if (state.models.ticker !== null) return;
+  state.models.ticker = window.setInterval(() => {
+    const observed = state.models.payload && state.models.payload.converting;
+    if (!localConversionRunning() && !observed) {
+      stopConversionTicker();
+      dom.convertElapsed.textContent = fmt.clock(conversionElapsedSeconds());
+      return;
+    }
+    dom.convertElapsed.textContent = fmt.clock(conversionElapsedSeconds());
+  }, 120);
+}
+
+function stopConversionTicker() {
+  if (state.models.ticker !== null) {
+    window.clearInterval(state.models.ticker);
+    state.models.ticker = null;
+  }
+}
+
+function renderPhaseSteps(currentIndex, status) {
+  for (let i = 0; i < dom.phaseSteps.length; i += 1) {
+    const step = dom.phaseSteps[i];
+    step.classList.remove('is-active', 'is-done', 'is-error', 'is-cancelled');
+    const stateName = conversionStepState(i, currentIndex, status);
+    if (stateName !== 'pending') step.classList.add(`is-${stateName}`);
+    if (stateName === 'active') step.setAttribute('aria-current', 'step');
+    else step.removeAttribute('aria-current');
+  }
+}
+
+function syncConversionPanel() {
+  if (!dom.convertProgress) return;
+  const conv = state.models.conversion;
+  const observed = state.models.payload && state.models.payload.converting
+    ? state.models.payload.converting
+    : null;
+  const external = Boolean(observed) && conv.status !== 'running';
+  const show =
+    localConversionRunning() ||
+    conv.status === 'done' ||
+    conv.status === 'error' ||
+    conv.status === 'cancelled' ||
+    external;
+
+  dom.convertProgress.hidden = !show;
+  if (!show) {
+    dom.convertError.hidden = true;
+    dom.convertUseBtn.hidden = true;
+    return;
+  }
+
+  const phase = external ? observed.phase : conv.phase;
+  const status = external ? 'running' : conv.status;
+  renderPhaseSteps(conversionPhaseIndex(phase), status);
+  dom.convertElapsed.textContent = fmt.clock(conversionElapsedSeconds());
+
+  if (external) {
+    const externalId = String(observed.id || observed.dtype || 'conversion');
+    if (state.models.externalSeenId !== externalId) {
+      state.models.externalSeenId = externalId;
+      state.models.logChars = 0;
+      dom.convertTerminal.textContent =
+        'This conversion was started outside this dialog. Live logs appear only for conversions started here.\n';
+    }
+    dom.convertState.textContent = `Conversion in progress — ${conversionPhaseLabel(observed.phase)}.`;
+    dom.convertCancelBtn.hidden = false;
+    dom.convertCancelBtn.disabled = state.models.cancelRequested;
+    dom.convertCancelBtn.textContent = state.models.cancelRequested ? 'Cancelling…' : 'Cancel';
+    dom.convertUseBtn.hidden = true;
+    dom.convertError.hidden = true;
+    ensureConversionTicker();
+    return;
+  }
+
+  if (conv.status === 'running') {
+    dom.convertState.textContent = conv.dtype
+      ? `${conv.dtype === 'float16' ? 'fp16' : 'bf16'} · ${conversionPhaseLabel(conv.phase)}`
+      : 'Starting conversion…';
+    dom.convertCancelBtn.hidden = false;
+    dom.convertCancelBtn.disabled = state.models.cancelRequested;
+    dom.convertCancelBtn.textContent = state.models.cancelRequested ? 'Cancelling…' : 'Cancel';
+    dom.convertUseBtn.hidden = true;
+    dom.convertError.hidden = true;
+    ensureConversionTicker();
+    return;
+  }
+
+  stopConversionTicker();
+  dom.convertCancelBtn.hidden = true;
+
+  if (conv.status === 'done') {
+    const converted = conv.model || {};
+    const name = modelName(converted);
+    dom.convertState.textContent = `${name} ready — use it when you want.`;
+    dom.convertUseBtn.hidden = !conv.model;
+    dom.convertUseBtn.disabled = modelsBusy() || Boolean(state.models.selecting);
+    dom.convertUseBtn.textContent =
+      state.models.selecting && state.models.selecting === String(converted.id || '')
+        ? 'Loading…'
+        : 'Use model';
+    dom.convertError.hidden = true;
+  } else if (conv.status === 'error') {
+    dom.convertState.textContent = 'Conversion stopped.';
+    dom.convertUseBtn.hidden = true;
+    dom.convertError.hidden = false;
+    dom.convertError.textContent = conversionErrorCopy(conv.error);
+  } else if (conv.status === 'cancelled') {
+    dom.convertState.textContent = 'Conversion cancelled.';
+    dom.convertUseBtn.hidden = true;
+    dom.convertError.hidden = true;
+  }
+}
+
+function appendConversionLog(text) {
+  if (!dom.convertTerminal) return;
+  let chunk = typeof text === 'string' ? text : String(text ?? '');
+  if (!chunk) return;
+  if (chunk.length > MAX_CONVERT_LOG_CHARS) chunk = chunk.slice(-MAX_CONVERT_LOG_CHARS);
+  const el = dom.convertTerminal;
+  const pinned = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+
+  if (state.models.logChars + chunk.length > MAX_CONVERT_LOG_CHARS) {
+    const keep = MAX_CONVERT_LOG_CHARS - chunk.length;
+    el.textContent = keep > 0 ? el.textContent.slice(el.textContent.length - keep) : '';
+    state.models.logChars = el.textContent.length;
+  }
+  el.appendChild(document.createTextNode(chunk));
+  state.models.logChars += chunk.length;
+  if (pinned) el.scrollTop = el.scrollHeight;
+}
+
+function resetConversionTerminal() {
+  state.models.logChars = 0;
+  if (dom.convertTerminal) {
+    dom.convertTerminal.textContent = '';
+    dom.convertTerminal.scrollTop = 0;
+  }
+  if (dom.convertError) {
+    dom.convertError.hidden = true;
+    dom.convertError.textContent = '';
+  }
+}
+
+function clearObservedConversion() {
+  if (state.models.payload && state.models.payload.converting) {
+    state.models.payload = { ...state.models.payload, converting: null };
+  }
+}
+
+function handleConversionDone(conv) {
+  clearObservedConversion();
+  stopConversionTicker();
+  dom.convertElapsed.textContent = fmt.clock(conversionElapsedSeconds());
+  const name = modelName(conv.model || {});
+  toast('success', `${name} converted. It is not active yet — use it when you want.`, 'Model ready');
+  announce(`${name} converted and ready to use.`);
+  state.models.signature = '';
+  refreshModels({ silent: true });
+  refreshHealth();
+}
+
+function handleConversionError(conv) {
+  clearObservedConversion();
+  stopConversionTicker();
+  const copy = conversionErrorCopy(conv.error);
+  toast('error', copy, 'Conversion failed');
+  announce(`Conversion failed: ${copy}`);
+  state.models.signature = '';
+  refreshModels({ silent: true });
+  refreshHealth();
+}
+
+function handleConversionCancelled() {
+  clearObservedConversion();
+  stopConversionTicker();
+  toast('info', 'Conversion cancelled. Nothing was switched.');
+  announce('Conversion cancelled.');
+  state.models.signature = '';
+  refreshModels({ silent: true });
+  refreshHealth();
+}
+
+function failConversion(message) {
+  if (state.models.conversion.status !== 'running') return;
+  const text = String(message || 'The conversion failed.');
+  state.models.conversion = {
+    ...state.models.conversion,
+    status: 'error',
+    error: { code: 'internal', message: text },
+  };
+  handleConversionError(state.models.conversion);
+  syncConversionPanel();
+  syncModelsControls();
+  updateControls();
+}
+
+function finishConversionCancelled() {
+  if (state.models.conversion.status !== 'running') return;
+  state.models.conversion = { ...state.models.conversion, status: 'cancelled' };
+  handleConversionCancelled();
+  syncConversionPanel();
+  syncModelsControls();
+  updateControls();
+}
+
+function handleConversionFrame(event) {
+  const prev = state.models.conversion;
+  const next = applyConversionEvent(prev, event);
+  if (next === prev) return;
+  state.models.conversion = next;
+
+  if (next.logs.length > prev.logs.length) {
+    appendConversionLog(next.logs[next.logs.length - 1]);
+  }
+  if (next.status !== prev.status) {
+    if (next.status === 'done') handleConversionDone(next);
+    else if (next.status === 'error') handleConversionError(next);
+    else if (next.status === 'cancelled') handleConversionCancelled(next);
+  }
+  syncConversionPanel();
+  syncModelsControls();
+  updateControls();
+}
+
+async function consumeConversionStream(res) {
+  const reader = res.body.getReader();
+  state.models.reader = reader;
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  try {
+    while (state.models.conversion.status === 'running') {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const text = decoder.decode(value, { stream: true });
+      if (!text) continue;
+      const parsed = parseSse(buffer, text);
+      buffer = parsed.rest;
+      for (const event of parsed.events) {
+        handleConversionFrame(event);
+        if (state.models.conversion.status !== 'running') break;
+      }
+      if (state.models.conversion.status !== 'running') break;
+    }
+
+    if (state.models.conversion.status === 'running') {
+      const tail = decoder.decode();
+      if (tail) {
+        const parsed = parseSse(buffer, tail);
+        buffer = parsed.rest;
+        for (const event of parsed.events) {
+          handleConversionFrame(event);
+          if (state.models.conversion.status !== 'running') break;
+        }
+      }
+      if (state.models.conversion.status === 'running' && buffer.trim()) {
+        const parsed = parseSse(buffer, '\n\n');
+        for (const event of parsed.events) {
+          handleConversionFrame(event);
+          if (state.models.conversion.status !== 'running') break;
+        }
+      }
+      if (state.models.conversion.status === 'running') {
+        failConversion('The conversion stream ended before it completed.');
+      }
+    }
+  } finally {
+    state.models.reader = null;
+    try {
+      await reader.cancel();
+    } catch {
+      /* reader already closed */
+    }
+  }
+}
+
+async function startConversion() {
+  if (modelsBusy()) {
+    toast('warn', 'Wait for the current job to finish before converting.');
+    return;
+  }
+
+  const dtype = selectedDtype();
+  state.models.dtype = dtype;
+  state.models.conversion = {
+    ...initialConversionState(),
+    status: 'running',
+    dtype,
+  };
+  state.models.startedAt = performance.now();
+  state.models.cancelRequested = false;
+  state.models.externalSeenId = '';
+  resetConversionTerminal();
+  dom.convertProgress.hidden = false;
+  dom.convertUseBtn.hidden = true;
+  dom.convertCancelBtn.hidden = false;
+  dom.convertCancelBtn.disabled = false;
+  dom.convertCancelBtn.textContent = 'Cancel';
+  dom.convertState.textContent = 'Starting conversion…';
+  dom.convertElapsed.textContent = '0:00.0';
+  setModelsStatus('');
+  ensureConversionTicker();
+  syncModelsControls();
+  syncConversionPanel();
+  updateControls();
+
+  const controller = new AbortController();
+  state.models.controller = controller;
+
+  try {
+    const res = await fetch('/api/models/convert', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({ dtype }),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const payload = await res.json().catch(() => null);
+      failConversion(modelConvertFailureCopy(res.status, payload));
+      return;
+    }
+    if (!res.body) {
+      throw new Error('This browser cannot read a streaming response.');
+    }
+
+    await consumeConversionStream(res);
+  } catch (error) {
+    if (state.models.conversion.status !== 'running') return;
+    if (error && error.name === 'AbortError') {
+      if (state.models.cancelRequested) finishConversionCancelled();
+      else failConversion('The conversion was interrupted.');
+    } else if (error instanceof TypeError) {
+      failConversion('Lost the connection to the studio server.');
+    } else {
+      failConversion(error && error.message ? error.message : 'The conversion failed.');
+    }
+  } finally {
+    state.models.controller = null;
+    state.models.reader = null;
+    state.models.cancelRequested = false;
+    stopConversionTicker();
+    syncModelsControls();
+    syncConversionPanel();
+    updateControls();
+  }
+}
+
+function cancelConversion() {
+  const external = state.models.payload && state.models.payload.converting;
+  if (!localConversionRunning() && !external) return;
+
+  state.models.cancelRequested = true;
+  dom.convertCancelBtn.disabled = true;
+  dom.convertCancelBtn.textContent = 'Cancelling…';
+  setModelsStatus('Cancelling conversion…');
+
+  fetch('/api/models/convert/cancel', {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { Accept: 'application/json' },
+  })
+    .then(() => {
+      window.setTimeout(() => {
+        refreshModels({ silent: true });
+        refreshHealth();
+      }, 500);
+    })
+    .catch(() => {});
+
+  try {
+    if (state.models.controller) state.models.controller.abort();
+  } catch {
+    /* ignore */
+  }
+
+  // Abort usually rejects the reader immediately. Keep a fallback so the
+  // dialog never stays stuck if the body is held open by the browser.
+  window.setTimeout(() => {
+    if (localConversionRunning() && state.models.cancelRequested) finishConversionCancelled();
+  }, 900);
+}
+
+async function selectModel(id) {
+  const modelId = String(id || '');
+  if (!modelId || state.models.selecting) return;
+  if (state.running || state.externalBusy) {
+    toast('warn', 'Wait for the current trace to finish before switching models.');
+    return;
+  }
+  if (observedConversion() || ['switching', 'loading'].includes(healthModelState(state.health))) {
+    toast('warn', 'Wait for the current model change to finish.');
+    return;
+  }
+
+  state.models.selecting = modelId;
+  setModelsStatus('Loading model…');
+  syncModelsControls();
+  syncConversionPanel();
+  updateControls();
+  announce('Loading model.');
+
+  try {
+    const res = await fetch('/api/models/select', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ id: modelId }),
+    });
+    const payload = await res.json().catch(() => null);
+
+    if (!res.ok) {
+      const message = modelSelectFailureCopy(res.status, payload);
+      setModelsStatus(message, 'error');
+      toast('error', message, 'Could not switch model');
+      announce(`Model switch failed: ${message}`);
+      refreshHealth();
+      refreshModels({ silent: true });
+      return;
+    }
+
+    const active =
+      payload && payload.active ? String(payload.active) : modelId;
+    setModelsStatus(`Active model: ${active}.`);
+    toast('success', `Active model is now ${active}.`);
+    announce(`Active model ${active}.`);
+    await Promise.all([refreshHealth(), refreshModels({ silent: true })]);
+  } catch {
+    setModelsStatus('Could not reach the studio server.', 'error');
+    toast('error', 'Could not reach the studio server.');
+  } finally {
+    state.models.selecting = '';
+    syncModelsControls();
+    syncConversionPanel();
+    updateControls();
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Library                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -2334,6 +3131,37 @@ function bindEvents() {
   dom.demoBtn.addEventListener('click', () => startJob({ demo: true }));
   dom.emptyDemoBtn.addEventListener('click', () => startJob({ demo: true }));
 
+  dom.modelsBtn.addEventListener('click', openModels);
+  dom.modelsClose.addEventListener('click', closeModels);
+  dom.modelsDialog.addEventListener('close', () => {
+    state.models.open = false;
+    dom.modelsBtn.setAttribute('aria-expanded', 'false');
+    stopModelsPoll();
+    unmountToastsFromDialog();
+    dom.modelsBtn.focus();
+  });
+  dom.modelsDialog.addEventListener('click', (event) => {
+    if (event.target === dom.modelsDialog) closeModels();
+  });
+  dom.modelsDialog.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeModels();
+    }
+  });
+  dom.convertBtn.addEventListener('click', startConversion);
+  dom.convertCancelBtn.addEventListener('click', cancelConversion);
+  dom.convertUseBtn.addEventListener('click', () => {
+    const converted = state.models.conversion.model;
+    if (converted && converted.id) selectModel(converted.id);
+  });
+  for (const input of dom.modelsDtypeInputs) {
+    input.addEventListener('change', () => {
+      state.models.dtype = selectedDtype();
+      syncModelsControls();
+    });
+  }
+
   dom.downloadSvgBtn.addEventListener('click', downloadSvg);
   dom.downloadPngBtn.addEventListener('click', downloadPng);
   dom.copyBtn.addEventListener('click', () => {
@@ -2419,6 +3247,7 @@ function bindEvents() {
 
   document.addEventListener('keydown', (event) => {
     if (dom.confirmDialog && dom.confirmDialog.open) return;
+    if (state.models.open || (dom.modelsDialog && dom.modelsDialog.open)) return;
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
       event.preventDefault();
       if (canTrace()) startJob();
@@ -2457,6 +3286,15 @@ function bindEvents() {
         /* ignore */
       }
     }
+    if (state.models.controller) {
+      try {
+        state.models.controller.abort();
+      } catch {
+        /* ignore */
+      }
+    }
+    stopModelsPoll();
+    stopConversionTicker();
     releaseImage();
     if (state.demoSourceUrl) URL.revokeObjectURL(state.demoSourceUrl);
   });
@@ -2485,6 +3323,8 @@ function init() {
   state.pendingAutoDemo = params.get('demo') === '1';
 
   refreshHealth();
+  // Learn about a conversion that is already running before the dialog opens.
+  refreshModels({ silent: true });
   state.healthTimer = window.setInterval(() => {
     if (!state.running && document.visibilityState !== 'hidden') refreshHealth();
   }, HEALTH_MS);

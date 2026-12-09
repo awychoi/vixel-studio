@@ -7,6 +7,7 @@ that package is being written in parallel.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import io
 import logging
@@ -20,6 +21,7 @@ from fastapi.responses import (
     FileResponse,
     JSONResponse,
     PlainTextResponse,
+    StreamingResponse,
 )
 from PIL import Image, ImageOps, UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
@@ -27,8 +29,15 @@ from starlette.datastructures import MutableHeaders, UploadFile
 from starlette.staticfiles import StaticFiles
 
 from ..config import VERSION, Settings
+from ..events import HEARTBEAT
 from ..jobs import Library
-from .sse import JobStreamingResponse, job_stream
+from ..models import (
+    ConversionConflict,
+    ConversionManager,
+    ConversionRequestError,
+    ModelRegistry,
+)
+from .sse import JobStreamingResponse, job_stream, sse_frame
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +61,10 @@ WEB_ASSETS_MISSING = (
 )
 
 DEFAULT_MAX_TOKENS = 20000
+
+#: A checkpoint load can take a while on a cold cache; the HTTP request gives
+#: up (504) rather than holding the connection forever. The worker keeps going.
+MODEL_SWITCH_TIMEOUT = 120.0
 
 
 class UploadRejected(Exception):
@@ -174,11 +187,17 @@ def _status(service: Any) -> dict[str, Any]:
 def _model_state(status: dict[str, Any]) -> dict[str, Any]:
     model = status.get("model")
     if isinstance(model, dict):
-        return {
+        described = {
             "state": str(model.get("state") or status.get("model_state") or "unknown"),
             "id": model.get("id", status.get("model_id")),
             "detail": str(model.get("detail") or status.get("model_detail") or ""),
         }
+        # MLX backends expose the active checkpoint; demo/fake keeps the
+        # historical three-key shape (older clients/tests rely on it).
+        for key in ("name", "path", "dtype", "bits"):
+            if key in model:
+                described[key] = model[key]
+        return described
     return {
         "state": str(model or status.get("model_state") or "unknown"),
         "id": status.get("model_id"),
@@ -314,22 +333,22 @@ def _mlx_available() -> bool:
     return True
 
 
-def _has_model_dir(model_dir: Path) -> bool:
-    try:
-        if not model_dir.is_dir():
-            return False
-        if (model_dir / "config.json").is_file():
-            return True
-        if model_dir.name == "Unlimited-SVG-8bit":
-            return True
-        if (model_dir / "Unlimited-SVG-8bit").is_dir():
-            return True
-        return any(model_dir.iterdir())
-    except OSError:  # pragma: no cover - unreadable path
-        return False
+def _conversion_guard(service: Any) -> Any:
+    """Tell the conversion manager when a job or a switch owns the machine."""
+
+    def guard() -> str | None:
+        status = _status(service)
+        if bool(status.get("busy")):
+            return "busy"
+        model = status.get("model")
+        if isinstance(model, dict) and str(model.get("state") or "") == "switching":
+            return "busy"
+        return None
+
+    return guard
 
 
-def _build_service(settings: Settings) -> Any:
+def _build_service(settings: Settings, registry: ModelRegistry) -> Any:
     from ..gen.fake import FakeBackend
     from ..gen.worker import GeneratorService
 
@@ -337,28 +356,36 @@ def _build_service(settings: Settings) -> Any:
     trace = settings.fixtures_dir / "traces" / settings.demo_trace
     demo_backend = FakeBackend(trace, settings.demo_rate)
     name = (settings.backend or "auto").strip().lower()
-
-    if name == "fake":
-        backend = FakeBackend(trace, settings.demo_rate)
-    elif name == "mlx":
-        from ..gen.mlx_backend import MLXBackend
-
-        backend = MLXBackend(settings.model_dir, settings.library_dir / "_cache")
-    elif name == "auto":
-        backend = None
-        if _mlx_available() and _has_model_dir(settings.model_dir):
-            try:
-                from ..gen.mlx_backend import MLXBackend
-
-                backend = MLXBackend(settings.model_dir, settings.library_dir / "_cache")
-            except Exception:  # pragma: no cover - optional dependency/weights
-                logger.warning("MLX backend unavailable, falling back to fake", exc_info=True)
-        if backend is None:
-            backend = FakeBackend(trace, settings.demo_rate)
-    else:
+    if name not in {"auto", "mlx", "fake"}:
         raise ValueError(f"unknown backend {settings.backend!r}; expected auto, mlx or fake")
 
-    return GeneratorService(backend, demo_backend, settings, Library(settings.library_dir))
+    backend = None
+    backend_factory = None
+    if name != "fake":
+        info = registry.resolve_active()
+        use_mlx = name == "mlx" or (name == "auto" and _mlx_available())
+        if info is not None and use_mlx:
+            from ..gen.mlx_backend import MLXBackend
+
+            cache_dir = settings.library_dir / "_cache"
+            backend = MLXBackend(Path(info.path), cache_dir)
+
+            def backend_factory(path: Path, _cache: Path = cache_dir) -> Any:
+                # Runs on the vixel-generation thread, never on the event loop.
+                return MLXBackend(Path(path), _cache)
+
+    if backend is None:
+        # Contract fallback: no valid checkpoint (or MLX unavailable in auto
+        # mode) runs the demo trace, which keeps the studio usable.
+        backend = FakeBackend(trace, settings.demo_rate)
+
+    return GeneratorService(
+        backend,
+        demo_backend,
+        settings,
+        Library(settings.library_dir),
+        backend_factory=backend_factory,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -402,19 +429,103 @@ def _index_response(settings: Settings) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# Conversion SSE
+# ---------------------------------------------------------------------------
+
+
+async def _client_disconnected(request: Request) -> bool:
+    checker = getattr(request, "is_disconnected", None)
+    if checker is None:
+        return False
+    try:
+        return bool(await checker())
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # pragma: no cover - transport-specific failure
+        logger.debug("request.is_disconnected() failed", exc_info=True)
+        return False
+
+
+async def _json_object(request: Request) -> dict[str, Any] | None:
+    try:
+        payload = await request.json()
+    except Exception:  # noqa: BLE001 - malformed/absent JSON is a 400
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+async def conversion_stream(
+    request: Request, manager: ConversionManager, session: Any
+) -> Any:
+    """Stream one conversion's events, heartbeating while the converter is quiet."""
+    queue = session.queue
+    try:
+        while True:
+            try:
+                item = await asyncio.wait_for(queue.get(), 1.0)
+            except TimeoutError:
+                if await _client_disconnected(request):
+                    break
+                yield HEARTBEAT
+                continue
+            if item is None:
+                break
+            if await _client_disconnected(request):
+                break
+            yield sse_frame(item)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - the response has already started
+        logger.exception("conversion stream %s failed", getattr(session, "id", "?"))
+    finally:
+        # Client disconnect (or a closed response) terminates the subprocess.
+        manager.cancel(session)
+
+
+class ConversionStreamingResponse(StreamingResponse):
+    """SSE response that cancels its conversion if the client goes away."""
+
+    def __init__(self, content: Any, *, manager: ConversionManager, session: Any, **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._manager = manager
+        self._session = session
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._manager.cancel(self._session)
+
+
+# ---------------------------------------------------------------------------
 # App factory
 # ---------------------------------------------------------------------------
 
 
-def create_app(settings: Settings | None = None, service: Any = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    service: Any = None,
+    *,
+    models: ModelRegistry | None = None,
+    conversions: ConversionManager | None = None,
+) -> FastAPI:
     """Build the HTTP edge.
 
-    ``service`` is injected by tests; when omitted it is constructed from
-    ``settings`` using the generation core (imported lazily).
+    ``service``, ``models``, and ``conversions`` are injected by tests; when
+    omitted they are constructed from ``settings`` (the generation core is
+    imported lazily so this module stays importable without MLX).
     """
     settings = settings or Settings.from_env()
+    registry = models if models is not None else ModelRegistry(settings.model_dir)
     if service is None:
-        service = _build_service(settings)
+        service = _build_service(settings, registry)
+    if conversions is None:
+        conversions = ConversionManager(
+            settings.model_dir,
+            registry=registry,
+            repo_root=settings.root,
+            guard=_conversion_guard(service),
+        )
 
     library = getattr(service, "library", None)
     if library is None:
@@ -427,11 +538,16 @@ def create_app(settings: Settings | None = None, service: Any = None) -> FastAPI
             yield
         finally:
             await service.stop()
+            close = getattr(conversions, "close", None)
+            if callable(close):
+                close()
 
     app = FastAPI(title="Vixel Studio", version=VERSION, lifespan=lifespan)
     app.state.settings = settings
     app.state.service = service
     app.state.library = library
+    app.state.models = registry
+    app.state.conversions = conversions
     app.add_middleware(_NoStoreWebMiddleware)
 
     # -- API ---------------------------------------------------------------
@@ -452,6 +568,126 @@ def create_app(settings: Settings | None = None, service: Any = None) -> FastAPI
             "uptime": float(status.get("uptime") or 0.0),
         }
 
+    # -- models ------------------------------------------------------------
+
+    @app.get("/api/models")
+    async def list_models(request: Request) -> dict[str, Any]:
+        registry = request.app.state.models
+        manager = request.app.state.conversions
+        items = registry.scan()
+        active = next((item.id for item in items if item.active), None)
+        return {
+            "items": [item.to_dict() for item in items],
+            "active": active,
+            "converting": manager.active,
+        }
+
+    @app.post("/api/models/select")
+    async def select_model(request: Request) -> Any:
+        payload = await _json_object(request)
+        if payload is None:
+            return _error_response(400, "invalid_request", "expected a JSON object")
+        model_id = payload.get("id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            return _error_response(400, "invalid_request", "id must be a non-empty string")
+
+        registry = request.app.state.models
+        manager = request.app.state.conversions
+        current_service = request.app.state.service
+        info = registry.get(model_id.strip())
+        if info is None:
+            return _not_found("model not found")
+        if manager.active is not None:
+            return _error_response(409, "converting", "a conversion is already running")
+        status = _status(current_service)
+        if bool(status.get("busy")):
+            return _error_response(409, "busy", "a job is already running")
+        if _model_state(status)["state"] == "switching":
+            return _error_response(409, "busy", "a model switch is already in progress")
+
+        select = getattr(current_service, "select_model", None)
+        if not callable(select):
+            return _error_response(
+                500, "model_load_failed", "model switching is not supported by this service"
+            )
+        try:
+            await asyncio.wait_for(
+                select(Path(info.path)), timeout=MODEL_SWITCH_TIMEOUT
+            )
+        except TimeoutError:
+            return _error_response(
+                504,
+                "model_load_failed",
+                f"model switch timed out after {int(MODEL_SWITCH_TIMEOUT)}s",
+            )
+        except Exception as exc:  # noqa: BLE001 - mapped to the contract error shape
+            if _is_busy_error(exc):
+                return _error_response(409, "busy", "a job or switch is already running")
+            logger.exception("could not switch to model %s", info.id)
+            return _error_response(
+                500,
+                "model_load_failed",
+                str(exc) or "the model could not be loaded",
+                detail=str(exc),
+            )
+
+        try:
+            info = registry.set_active(info.id)
+        except Exception:  # noqa: BLE001 - the switch itself succeeded
+            logger.warning("could not persist active model %s", info.id, exc_info=True)
+        return {
+            "ok": True,
+            "active": info.id,
+            "model": info.to_dict(),
+            "state": "ready",
+        }
+
+    @app.post("/api/models/convert")
+    async def convert_model(request: Request) -> Any:
+        payload = await _json_object(request)
+        if payload is None:
+            return _error_response(400, "invalid_request", "expected a JSON object")
+        dtype = payload.get("dtype")
+        name = payload.get("name")
+        repo = payload.get("repo")
+        manager = request.app.state.conversions
+        # Reject an occupied machine before spawning anything: the manager's
+        # guard is authoritative, but an injected/custom manager may not have
+        # one, and the contract fixes the 409 shapes here.
+        status = _status(request.app.state.service)
+        if bool(status.get("busy")):
+            return _error_response(409, "busy", "a job is already running")
+        if _model_state(status)["state"] == "switching":
+            return _error_response(409, "busy", "a model switch is already in progress")
+        try:
+            session = manager.start(dtype, name=name, repo=repo)
+        except ConversionConflict as exc:
+            return _error_response(409, exc.code, str(exc))
+        except ConversionRequestError as exc:
+            return _error_response(400, exc.code, str(exc))
+        except Exception as exc:  # noqa: BLE001 - surface a clean 500, not a trace
+            logger.exception("could not start a conversion")
+            return _error_response(500, "internal", f"could not start conversion: {exc}")
+        return ConversionStreamingResponse(
+            conversion_stream(request, manager, session),
+            manager=manager,
+            session=session,
+            media_type="text/event-stream",
+            headers=dict(SSE_HEADERS),
+        )
+
+    @app.post("/api/models/convert/cancel")
+    async def cancel_conversion(request: Request) -> Any:
+        manager = request.app.state.conversions
+        try:
+            cancelled = bool(manager.cancel())
+        except Exception:  # noqa: BLE001 - cancellation is best effort
+            logger.exception("could not cancel the conversion")
+            cancelled = False
+        if not cancelled:
+            return _not_found("no conversion is running")
+        return {"ok": True}
+
     @app.post("/api/jobs")
     async def create_job(request: Request) -> Any:
         current_settings = request.app.state.settings
@@ -471,7 +707,12 @@ def create_app(settings: Settings | None = None, service: Any = None) -> FastAPI
             return _error_response(400, "invalid_image", "could not parse the multipart form")
         try:
             current_service = request.app.state.service
+            conversions = request.app.state.conversions
             demo = _truthy(_form_value(form, "demo"))
+            if not demo and conversions.active is not None:
+                return _error_response(
+                    409, "converting", "a model conversion is already running"
+                )
 
             default_max = min(DEFAULT_MAX_TOKENS, int(current_settings.max_tokens))
             temperature = _parse_float(_form_value(form, "temperature"), 0.2)
@@ -490,6 +731,8 @@ def create_app(settings: Settings | None = None, service: Any = None) -> FastAPI
                     "the model is not loaded",
                     detail=_model_detail(status),
                 )
+            if not demo and _model_state(status)["state"] == "switching":
+                return _error_response(409, "busy", "a model switch is already in progress")
             if bool(status.get("busy")):
                 return _error_response(409, "busy", "another job is already running")
 
@@ -522,6 +765,12 @@ def create_app(settings: Settings | None = None, service: Any = None) -> FastAPI
                 if demo_source.is_file():
                     source_png = await run_in_threadpool(demo_source.read_bytes)
 
+            # Re-check after preprocessing: a conversion may have started while
+            # the upload was being decoded.
+            if not demo and conversions.active is not None:
+                return _error_response(
+                    409, "converting", "a model conversion is already running"
+                )
             try:
                 handle = current_service.start_job(prepared, params, source_png, demo=demo)
             except Exception as exc:

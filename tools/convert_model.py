@@ -3,19 +3,38 @@
 
 Why this exists: Unlimited-SVG ships as a PyTorch/Transformers checkpoint whose
 ``config.json`` does not advertise a ``model_type`` that ``mlx_vlm`` knows how to
-build. The community workaround is a one-line config patch:
+build. The community workaround is a config patch:
 
     "model_type": ...  ->  "model_type": "deepseekocr"
 
-This tool performs that patch on a *copy* of the upstream snapshot (leaving the
-original and the Hugging Face cache untouched), prints the diff, then invokes
-``mlx_vlm.convert``.
+The processor metadata needs the same treatment. ``mlx_vlm`` resolves the
+processor from ``config.json``'s ``architectures``/``auto_map``; leaving
+``UnlimitedSVGForCausalLM`` + the custom ``auto_map`` there makes conversion save
+``UnlimitedSVGProcessor`` in the sidecars, and a later ``mlx_vlm.load`` (which
+only knows ``DeepseekOCRProcessor``) fails with "Unrecognized processing class".
+The tool therefore also:
+
+* sets top-level ``architectures`` to ``["DeepseekOCRForCausalLM"]`` and drops
+  ``auto_map`` (mirroring the known-good community checkpoint);
+* forces ``processor_class`` in both ``tokenizer_config.json`` and
+  ``processor_config.json`` to ``DeepseekOCRProcessor``;
+* keeps the Unlimited-SVG 2048/no-crop preprocessing values in
+  ``processor_config.json`` so switching to the base processor class does not
+  silently fall back to 640/1024/cropping.
+
+All patches happen on a *copy* of the upstream snapshot (leaving the original and
+the Hugging Face cache untouched); the diff is printed, then ``mlx_vlm.convert``
+runs.
 
     # 8-bit (default, smaller, faster to load)
     .venv/bin/python tools/convert_model.py
 
-    # bf16 (larger, closest to upstream)
-    .venv/bin/python tools/convert_model.py --bf16
+    # bf16 (larger, closest to upstream; --bf16 is an alias)
+    .venv/bin/python tools/convert_model.py --dtype bfloat16
+
+    # fp16 (experimental) / fp32 (diagnostics only)
+    .venv/bin/python tools/convert_model.py --dtype float16
+    .venv/bin/python tools/convert_model.py --dtype float32
 
 Requires the ``mlx`` extra: ``uv sync --extra dev --extra mlx`` (Apple Silicon).
 Nothing is downloaded or imported from the network at module import time and
@@ -45,11 +64,32 @@ UPSTREAM_REPO = "baidu/Unlimited-SVG"
 UPSTREAM_LICENSE = "MIT"
 UPSTREAM_RELEASE = "2026-12-01"
 PATCHED_MODEL_TYPE = "deepseekocr"
+PATCHED_ARCHITECTURES = ["DeepseekOCRForCausalLM"]
+PATCHED_PROCESSOR_CLASS = "DeepseekOCRProcessor"
+# DeepseekOCRProcessor's class defaults are 1024/640/cropping=True (its
+# DeepSeek-OCR training shape). Unlimited-SVG uses one uncropped 2048 canvas, so
+# keep those overrides in the processor config when we switch classes.
+UNLIMITED_SVG_PREPROCESSING = {"base_size": 2048, "image_size": 2048, "cropping": False}
+REQUIRED_SIDECARS = ("tokenizer.json", "tokenizer_config.json", "processor_config.json")
 
 DEFAULT_OUT_8BIT = "models/Unlimited-SVG-8bit"
 DEFAULT_OUT_BF16 = "models/Unlimited-SVG-bf16"
+DEFAULT_OUT_FP16 = "models/Unlimited-SVG-fp16"
+DEFAULT_OUT_FP32 = "models/Unlimited-SVG-fp32"
 DEFAULT_WORK_DIR = "models/_convert"
 DEFAULT_MANIFEST = "models/manifest.json"
+MODEL_MARKER = ".vixel-model.json"
+
+# ``None`` means the default 8-bit quantized path; the others are passed
+# straight through to mlx_vlm.convert --dtype.
+CONVERSION_DTYPES = ("bfloat16", "float16", "float32")
+DEFAULT_OUT_BY_DTYPE: dict[str | None, str] = {
+    None: DEFAULT_OUT_8BIT,
+    "bfloat16": DEFAULT_OUT_BF16,
+    "float16": DEFAULT_OUT_FP16,
+    "float32": DEFAULT_OUT_FP32,
+}
+QUANTIZATION_8BIT = {"mode": "affine", "bits": 8, "group_size": 64}
 
 ALLOW_PATTERNS = ["*.json", "*.safetensors", "*.model", "*.txt", "*.py"]
 IGNORE_COPY = shutil.ignore_patterns(".cache", ".git", "__pycache__")
@@ -122,10 +162,15 @@ def build_parser() -> argparse.ArgumentParser:
             "\n"
             "Examples:\n"
             "  .venv/bin/python tools/convert_model.py --dry-run\n"
-            "  .venv/bin/python tools/convert_model.py                  # 8-bit\n"
-            "  .venv/bin/python tools/convert_model.py --bf16           # unquantized\n"
-            "  .venv/bin/python tools/convert_model.py --bf16 \\\n"
+            "  .venv/bin/python tools/convert_model.py                        # 8-bit\n"
+            "  .venv/bin/python tools/convert_model.py --bf16                 # bf16 alias\n"
+            "  .venv/bin/python tools/convert_model.py --dtype float16        # experimental\n"
+            "  .venv/bin/python tools/convert_model.py --dtype bfloat16 \\\n"
             "      --out models/Unlimited-SVG-bf16 --revision <commit>\n"
+            "\n"
+            "Output defaults: 8-bit -> models/Unlimited-SVG-8bit, bfloat16 ->\n"
+            "models/Unlimited-SVG-bf16, float16 -> models/Unlimited-SVG-fp16, float32 ->\n"
+            "models/Unlimited-SVG-fp32.\n"
             "\n"
             "The upstream snapshot is copied to <work-dir>/patched; the copy is what gets\n"
             "patched, so the Hugging Face cache and the snapshot itself stay pristine.\n"
@@ -148,7 +193,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "MLX output directory (default: "
-            f"{DEFAULT_OUT_8BIT}, or {DEFAULT_OUT_BF16} with --bf16)."
+            f"{DEFAULT_OUT_8BIT}, {DEFAULT_OUT_BF16} for bfloat16, "
+            f"{DEFAULT_OUT_FP16} for float16, {DEFAULT_OUT_FP32} for float32)."
         ),
     )
     parser.add_argument(
@@ -162,9 +208,18 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Conversion manifest to write (default: {DEFAULT_MANIFEST}).",
     )
     parser.add_argument(
+        "--dtype",
+        choices=CONVERSION_DTYPES,
+        default=None,
+        help=(
+            "Save unquantized weights in this dtype. Omit it for the default 8-bit "
+            "quantized path (--quantize --q-bits 8 --q-group-size 64)."
+        ),
+    )
+    parser.add_argument(
         "--bf16",
         action="store_true",
-        help="Keep bf16 weights instead of quantizing to 8 bits (larger, closer to upstream).",
+        help="Alias for --dtype bfloat16 (larger than 8-bit, closest to upstream).",
     )
     parser.add_argument(
         "--overwrite",
@@ -179,9 +234,32 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def resolve_dtype(args: argparse.Namespace, parser: argparse.ArgumentParser) -> str | None:
+    """Resolve the ``--bf16`` alias against ``--dtype`` (None means 8-bit).
+
+    ``--bf16 --dtype bfloat16`` is redundant but consistent, so it is accepted;
+    any other combination is a user error and gets argparse's exit code 2.
+    """
+    if not args.bf16:
+        return args.dtype
+    if args.dtype not in (None, "bfloat16"):
+        parser.error(
+            "--bf16 is an alias for --dtype bfloat16; "
+            f"do not combine it with --dtype {args.dtype}"
+        )
+    return "bfloat16"
+
+
+def default_out(dtype: str | None) -> str:
+    """Default output directory for a resolved dtype (None = 8-bit)."""
+    return DEFAULT_OUT_BY_DTYPE[dtype]
+
+
 def print_plan(args: argparse.Namespace, out: Path, work_dir: Path, manifest: Path) -> None:
     patched = work_dir / "patched"
-    cmd = build_convert_command(patched, out, bf16=args.bf16)
+    dtype = args.dtype
+    cmd = build_convert_command(patched, out, dtype=dtype)
+    weights = "8-bit quantized (group size 64)" if dtype is None else dtype
     print("convert_model plan (dry run, no files written):")
     print(f"  upstream repo : {args.repo}")
     print(f"  revision      : {args.revision or '<default branch>'}")
@@ -189,23 +267,35 @@ def print_plan(args: argparse.Namespace, out: Path, work_dir: Path, manifest: Pa
     print(f"  snapshot      : {work_dir / 'upstream'}")
     print(f"  patched copy  : {patched}")
     print(f"  output        : {out}")
-    print(f"  weights       : {'bfloat16' if args.bf16 else '8-bit, group size 64'}")
+    print(f"  dtype         : {weights}")
+    print(f"  quantization  : {'affine, 8-bit, group size 64' if dtype is None else 'none'}")
     print(f"  manifest      : {manifest}")
     print()
     print("Steps:")
     print("  1. huggingface_hub.snapshot_download(... allow_patterns=" + ", ".join(ALLOW_PATTERNS) + ")")
     print(f"  2. copy the snapshot to {patched} (skips .cache)")
-    print('  3. back up config.json -> config.orig.json and patch model_type -> "deepseekocr"')
-    print("  4. print a unified diff of the config change")
+    print(
+        '  3. back up config.json -> config.orig.json and patch '
+        'model_type -> "deepseekocr", architectures -> ["DeepseekOCRForCausalLM"], '
+        "drop auto_map"
+    )
+    print(
+        '  4. patch tokenizer_config.json + processor_config.json '
+        'processor_class -> "DeepseekOCRProcessor" (keeping 2048/no-crop preprocessing) '
+        "and print the config diff"
+    )
     print("  5. run:")
     print("       " + shlex.join(cmd))
-    print("  6. verify config.json + safetensors, sha256 the largest weight, write the manifest")
+    print(
+        "  6. verify config.json, tokenizer/processor sidecars, and safetensors; "
+        "sha256 the largest weight; write the manifest"
+    )
     print()
     print("Requires the mlx extra: uv sync --extra dev --extra mlx")
     print("Next after a real run: uv run vixel serve")
 
 
-def build_convert_command(patched: Path, out: Path, *, bf16: bool) -> list[str]:
+def build_convert_command(patched: Path, out: Path, *, dtype: str | None) -> list[str]:
     # Prefer the console script installed next to this interpreter; fall back to
     # the module entry point used by older/newer mlx-vlm releases.
     console_script = Path(sys.executable).with_name("mlx_vlm.convert")
@@ -214,10 +304,10 @@ def build_convert_command(patched: Path, out: Path, *, bf16: bool) -> list[str]:
     else:
         base = [sys.executable, "-m", "mlx_vlm.convert"]
     cmd = [*base, "--hf-path", str(patched), "--mlx-path", str(out)]
-    if bf16:
-        cmd += ["--dtype", "bfloat16"]
-    else:
+    if dtype is None:
         cmd += ["--quantize", "--q-bits", "8", "--q-group-size", "64"]
+    else:
+        cmd += ["--dtype", dtype]
     return cmd
 
 
@@ -313,14 +403,172 @@ def patch_config(patched: Path) -> tuple[str, object]:
     return diff, current
 
 
+def _load_json_object(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ConvertError(f"could not read {path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise ConvertError(f"{path.name} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConvertError(f"{path.name} is not a JSON object")
+    return data
+
+
+def _write_json_object(path: Path, data: dict) -> None:
+    try:
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except OSError as exc:
+        raise ConvertError(f"could not write {path}: {exc}") from exc
+
+
+def patch_processor_metadata(patched: Path) -> dict:
+    """Patch the metadata mlx-vlm uses to pick the processor and preprocessing.
+
+    ``mlx_vlm`` resolves the processor class from ``config.json``'s
+    ``architectures``/``auto_map``. The upstream values select
+    ``UnlimitedSVGProcessor``, which the app's ``mlx_vlm.load`` does not know;
+    mirror the community checkpoint instead. Returns a JSON-serialisable record
+    of what changed for the conversion manifest.
+    """
+    record: dict[str, object] = {}
+
+    # 1. config.json: architectures + auto_map.
+    config_path = patched / "config.json"
+    config = _load_json_object(config_path)
+    original_architectures = config.get("architectures")
+    config_changed = False
+    if original_architectures != PATCHED_ARCHITECTURES:
+        config["architectures"] = list(PATCHED_ARCHITECTURES)
+        config_changed = True
+        print(
+            f"Patched architectures: {original_architectures!r} -> {PATCHED_ARCHITECTURES!r}"
+        )
+    auto_map = config.pop("auto_map", None)
+    if auto_map is not None:
+        config_changed = True
+        print("Dropped top-level auto_map (custom UnlimitedSVG code is not loadable by mlx-vlm).")
+    if config_changed:
+        _write_json_object(config_path, config)
+    record["architectures"] = {
+        "from": original_architectures,
+        "to": list(PATCHED_ARCHITECTURES),
+    }
+    record["auto_map_dropped"] = auto_map is not None
+
+    # 2. tokenizer_config.json: processor_class. ProcessorMixin.save_pretrained
+    #    copies the loaded processor's class name here during conversion, so
+    #    this keeps the copy consistent even if the converter preserves it.
+    tokenizer_config_path = patched / "tokenizer_config.json"
+    if not tokenizer_config_path.is_file():
+        print(
+            "warning: tokenizer_config.json is missing from the snapshot copy; "
+            "the converter should generate it, and verification will require it."
+        )
+        record["tokenizer_config_processor_class"] = {
+            "from": None,
+            "to": PATCHED_PROCESSOR_CLASS,
+            "patched": False,
+        }
+    else:
+        tokenizer_config = _load_json_object(tokenizer_config_path)
+        previous = tokenizer_config.get("processor_class")
+        if previous != PATCHED_PROCESSOR_CLASS:
+            tokenizer_config["processor_class"] = PATCHED_PROCESSOR_CLASS
+            _write_json_object(tokenizer_config_path, tokenizer_config)
+            print(
+                "Patched tokenizer_config.json processor_class: "
+                f'{previous!r} -> "{PATCHED_PROCESSOR_CLASS}"'
+            )
+        record["tokenizer_config_processor_class"] = {
+            "from": previous,
+            "to": PATCHED_PROCESSOR_CLASS,
+            "patched": previous != PATCHED_PROCESSOR_CLASS,
+        }
+
+    # 3. processor_config.json: processor_class + Unlimited-SVG preprocessing.
+    #    DeepseekOCRProcessor defaults to 1024/640/cropping=True, so dropping
+    #    UnlimitedSVGProcessor without carrying these values would silently
+    #    change the canvas the vision encoder sees.
+    processor_config_path = patched / "processor_config.json"
+    if not processor_config_path.is_file():
+        print(
+            "warning: processor_config.json is missing from the snapshot copy; "
+            "the converter should generate it, and verification will require it."
+        )
+        record["processor_config"] = {
+            "processor_class": {"from": None, "to": PATCHED_PROCESSOR_CLASS},
+            "preprocessing": dict(UNLIMITED_SVG_PREPROCESSING),
+            "patched": False,
+        }
+    else:
+        processor_config = _load_json_object(processor_config_path)
+        previous_class = processor_config.get("processor_class")
+        changed = []
+        if previous_class != PATCHED_PROCESSOR_CLASS:
+            processor_config["processor_class"] = PATCHED_PROCESSOR_CLASS
+            changed.append(f"processor_class {previous_class!r} -> {PATCHED_PROCESSOR_CLASS!r}")
+        for key, value in UNLIMITED_SVG_PREPROCESSING.items():
+            previous = processor_config.get(key)
+            if previous != value:
+                processor_config[key] = value
+                changed.append(f"{key} {previous!r} -> {value!r}")
+        if changed:
+            _write_json_object(processor_config_path, processor_config)
+            print("Patched processor_config.json: " + "; ".join(changed))
+        record["processor_config"] = {
+            "processor_class": {
+                "from": previous_class,
+                "to": PATCHED_PROCESSOR_CLASS,
+            },
+            "preprocessing": dict(UNLIMITED_SVG_PREPROCESSING),
+            "patched": bool(changed),
+        }
+
+    return record
+
+
 def verify_output(out: Path) -> tuple[dict, list[Path], Path]:
     config_path = out / "config.json"
     if not config_path.is_file():
         raise ConvertError(f"conversion finished but {config_path} is missing")
-    try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ConvertError(f"converted config.json is unreadable: {exc}") from exc
+    config = _load_json_object(config_path)
+
+    missing = [name for name in REQUIRED_SIDECARS if not (out / name).is_file()]
+    if missing:
+        raise ConvertError(
+            "conversion finished but required tokenizer/processor file(s) are missing: "
+            + ", ".join(missing)
+        )
+
+    tokenizer_config = _load_json_object(out / "tokenizer_config.json")
+    processor_config = _load_json_object(out / "processor_config.json")
+
+    if config.get("architectures") != PATCHED_ARCHITECTURES:
+        raise ConvertError(
+            "converted config.json architectures must be "
+            f"{PATCHED_ARCHITECTURES!r} for mlx-vlm, got {config.get('architectures')!r}"
+        )
+    if "auto_map" in config:
+        raise ConvertError(
+            "converted config.json still has a top-level auto_map; mlx-vlm resolves it to "
+            "custom UnlimitedSVG code instead of DeepseekOCR"
+        )
+    for name, sidecar in (
+        ("tokenizer_config.json", tokenizer_config),
+        ("processor_config.json", processor_config),
+    ):
+        if sidecar.get("processor_class") != PATCHED_PROCESSOR_CLASS:
+            raise ConvertError(
+                f"converted {name} processor_class must be {PATCHED_PROCESSOR_CLASS!r}, "
+                f"got {sidecar.get('processor_class')!r}; mlx_vlm.load will reject it"
+            )
+    for key, expected in UNLIMITED_SVG_PREPROCESSING.items():
+        if processor_config.get(key) != expected:
+            raise ConvertError(
+                f"converted processor_config.json {key} must be {expected!r} "
+                f"(Unlimited-SVG's 2048/no-crop canvas), got {processor_config.get(key)!r}"
+            )
 
     weights = sorted(out.rglob("*.safetensors"), key=lambda p: p.stat().st_size, reverse=True)
     weights = [p for p in weights if p.is_file()]
@@ -337,6 +585,7 @@ def write_manifest(
     args: argparse.Namespace,
     config: dict,
     original_model_type: object,
+    processor_patch: dict,
     weights: list[Path],
     largest: Path,
     largest_sha256: str,
@@ -355,6 +604,12 @@ def write_manifest(
     if (out / config_rel).is_file():
         files[config_rel] = {"bytes": (out / config_rel).stat().st_size, "sha256": None}
 
+    dtype = args.dtype
+    quantization = dict(QUANTIZATION_8BIT) if dtype is None else None
+    # 8-bit weights still compute in the checkpoint dtype (bf16); the explicit
+    # dtype modes cast the weights themselves.
+    compute_dtype = dtype or config.get("dtype") or config.get("torch_dtype") or "bfloat16"
+
     record = {
         "schema": 1,
         "generated_by": "tools/convert_model.py",
@@ -366,16 +621,19 @@ def write_manifest(
             "commit": args.revision,
             "note": (
                 "Self-converted from the upstream PyTorch checkpoint. The config model_type "
-                f'patch to "{PATCHED_MODEL_TYPE}" is a compatibility bet; verify the conversion '
-                "with tools/parity.py before trusting it."
+                f'patch to "{PATCHED_MODEL_TYPE}", the architectures/auto_map replacement, and '
+                f"the {PATCHED_PROCESSOR_CLASS} processor metadata are compatibility bets; "
+                "verify the conversion with tools/parity.py before trusting it."
             ),
         },
         "model": {
             "repo": args.repo,
             "path": str(relative_out),
             "revision": args.revision,
-            "dtype": "bfloat16" if args.bf16 else (config.get("dtype") or None),
-            "bits": None if args.bf16 else 8,
+            "dtype": dtype or compute_dtype,
+            "compute_dtype": compute_dtype,
+            "quantization": quantization,
+            "bits": None if dtype is not None else 8,
             "params": None,
             "vision_tokens": 1024,
             "canvas": 2048,
@@ -390,10 +648,13 @@ def write_manifest(
             "command": shlex.join(command),
             "work_dir": str(relative_work),
             "patched_copy": str(relative_work / "patched"),
-            "quantize": not args.bf16,
-            "q_bits": None if args.bf16 else 8,
-            "q_group_size": None if args.bf16 else 64,
+            "dtype": dtype,
+            "quantization": quantization,
+            "quantize": dtype is None,
+            "q_bits": None if dtype is not None else 8,
+            "q_group_size": None if dtype is not None else 64,
             "model_type_patch": {"from": original_model_type, "to": PATCHED_MODEL_TYPE},
+            "processor_patch": processor_patch,
             "config_backup": str(relative_work / "config.orig.json"),
         },
         "files": files,
@@ -409,10 +670,54 @@ def write_manifest(
     os.replace(tmp, manifest_path)
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+def write_model_marker(
+    out: Path,
+    *,
+    upstream: str,
+    revision: str | None,
+    dtype: str | None,
+) -> Path:
+    """Write ``<out>/.vixel-model.json`` to mark this directory as self-converted.
 
-    out = resolve_path(args.out or (DEFAULT_OUT_BF16 if args.bf16 else DEFAULT_OUT_8BIT))
+    The app uses the marker's existence for ``source: "converted"``; the other
+    fields make the directory self-describing when the manifest is elsewhere.
+    """
+    marker = out / MODEL_MARKER
+    record = {
+        "source": "converted",
+        "upstream": upstream,
+        "revision": revision,
+        # 8-bit weights still compute in bf16; the model page derives the
+        # quantization from config.json, as it does for community builds.
+        "dtype": dtype or "bfloat16",
+        "created": datetime.now(UTC).isoformat(timespec="seconds"),
+        "converter": "tools/convert_model.py",
+    }
+    tmp = marker.with_name(marker.name + ".tmp")
+    tmp.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, marker)
+    return marker
+
+
+def progress_phase(phase: str) -> None:
+    """Emit a flushed, machine-readable phase line for the in-app converter log."""
+    print(f"[vixel] phase={phase}", flush=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    # The in-app converter streams our stdout to a terminal pane, so make every
+    # line available promptly even when stdout is a pipe rather than a TTY.
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(line_buffering=True)
+        except (OSError, ValueError):  # pragma: no cover - exotic stdout wrappers
+            pass
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.dtype = resolve_dtype(args, parser)
+
+    out = resolve_path(args.out or default_out(args.dtype))
     work_dir = resolve_path(args.work_dir)
     manifest_path = resolve_path(args.manifest)
 
@@ -447,6 +752,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from huggingface_hub import snapshot_download  # lazy, after --help/--dry-run
 
+    progress_phase("download")
     print(f"[1/6] Downloading {args.repo} ({args.revision or 'default branch'}) -> {snapshot_dir}")
     try:
         snapshot_download(
@@ -463,6 +769,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {snapshot_dir / 'config.json'} is missing after download.", file=sys.stderr)
         return 1
 
+    # The app's phase stepper has four phases; the copy is part of preparing
+    # the patched snapshot, so it belongs to "patch".
+    progress_phase("patch")
     print("[2/6] Copying the snapshot to a working directory")
     try:
         copy_snapshot(snapshot_dir, patched_dir)
@@ -470,9 +779,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    print("[3/6] Patching config.json")
+    print("[3/6] Patching config.json and processor metadata")
     try:
         _diff, original_model_type = patch_config(patched_dir)
+        processor_patch = patch_processor_metadata(patched_dir)
     except AlreadyPatchedError as exc:
         print(f"error: {exc}", file=sys.stderr)
         # The copy is useless now; leave it for inspection but be explicit.
@@ -481,7 +791,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    cmd = build_convert_command(patched_dir, out, bf16=args.bf16)
+    cmd = build_convert_command(patched_dir, out, dtype=args.dtype)
+    progress_phase("convert")
     print("[4/6] Running the converter")
     print("      " + shlex.join(cmd))
     completed = subprocess.run(cmd, cwd=str(REPO_ROOT), check=False)
@@ -497,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
         print(hint, file=sys.stderr)
         return completed.returncode or 1
 
+    progress_phase("verify")
     print("[5/6] Verifying the converted checkpoint")
     try:
         config, weights, largest = verify_output(out)
@@ -504,7 +816,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     largest_size = largest.stat().st_size
-    print(f"      config.json : model_type={config.get('model_type', '<missing>')}")
+    print(
+        f"      config.json : model_type={config.get('model_type', '<missing>')} "
+        f"architectures={config.get('architectures')!r}"
+    )
+    print(
+        "      sidecars    : "
+        + ", ".join(REQUIRED_SIDECARS)
+        + f" (processor_class={PATCHED_PROCESSOR_CLASS})"
+    )
     print(f"      weights     : {len(weights)} safetensors file(s)")
     print(f"      largest     : {largest.name} ({human_bytes(largest_size)})")
     print("      sha256      : hashing the largest weight file (this can take a minute)")
@@ -519,6 +839,7 @@ def main(argv: list[str] | None = None) -> int:
             args=args,
             config=config,
             original_model_type=original_model_type,
+            processor_patch=processor_patch,
             weights=weights,
             largest=largest,
             largest_sha256=largest_sha256,
@@ -528,10 +849,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: could not write manifest {manifest_path}: {exc}", file=sys.stderr)
         return 1
 
+    try:
+        marker = write_model_marker(
+            out,
+            upstream=args.repo,
+            revision=args.revision,
+            dtype=args.dtype,
+        )
+    except OSError as exc:
+        print(f"error: could not write {out / MODEL_MARKER}: {exc}", file=sys.stderr)
+        return 1
+
     print()
     print(f"Conversion complete: {out}")
     print(f"  weights sha256: {largest_sha256}")
     print(f"  manifest      : {manifest_path}")
+    print(f"  source marker : {marker}")
+    # The in-app converter parses these two lines (order matters: model first).
+    print(f"[vixel] model={out}", flush=True)
+    progress_phase("done")
     print()
     print("Next steps:")
     print(f"  VIXEL_MODEL_DIR={out} uv run vixel serve")

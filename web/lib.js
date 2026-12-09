@@ -214,4 +214,442 @@ export const fmt = {
   },
 };
 
-export default { parseSse, coalesceGrows, isGrowth, fmt, FALLBACK_VIEWBOX };
+/* ------------------------------------------------------------------ */
+/* Model management helpers                                            */
+/* ------------------------------------------------------------------ */
+
+/** Dtype choices offered by the in-app converter (docs/MODELS-CONTRACT.md). */
+export const MODEL_DTYPES = [
+  {
+    value: 'bfloat16',
+    label: 'bf16',
+    short: 'BF16',
+    note: 'Recommended. Keeps the checkpoint close to its training precision.',
+  },
+  {
+    value: 'float16',
+    label: 'fp16',
+    short: 'FP16',
+    note: 'Experimental. Slightly faster, but bright strokes can clip.',
+  },
+];
+
+/** Converter phases, in order. Mirrors the `phase` SSE events. */
+export const CONVERSION_PHASES = [
+  { id: 'download', label: 'Download' },
+  { id: 'patch', label: 'Patch' },
+  { id: 'convert', label: 'Convert' },
+  { id: 'verify', label: 'Verify' },
+];
+
+export const CONVERTING_NOTICE = 'Converting a model — tracing resumes after';
+export const SWITCHING_NOTICE = 'Switching models — tracing resumes after';
+export const LOADING_NOTICE = 'Loading model — tracing resumes after';
+
+/**
+ * Short dtype token for a ModelInfo / health model object.
+ *
+ * The 8-bit community checkpoint reports `bits: 8` but MLX may still describe
+ * its compute dtype as float16, so an explicit bit width wins over dtype.
+ * Converted checkpoints report `bits: null` and their real dtype. When the
+ * backend is silent, the directory name is the last hint; the historical
+ * 8-bit label is the final fallback.
+ */
+export function modelDtypeLabel(model) {
+  if (!model || typeof model !== 'object') return '8-BIT';
+  const dtype = String(model.dtype || '').trim().toLowerCase();
+  const name = String(model.name || model.id || '')
+    .trim()
+    .toLowerCase();
+  const bits = finiteNumber(model.bits);
+
+  if (bits !== null && bits > 0) {
+    const whole = Math.round(bits);
+    if (whole === 16) {
+      if (dtype.includes('bfloat') || dtype === 'bf16') return 'BF16';
+      if (dtype.includes('float16') || dtype === 'fp16' || dtype === 'half') return 'FP16';
+    }
+    return `${whole}-BIT`;
+  }
+
+  if (dtype.includes('bfloat') || dtype === 'bf16') return 'BF16';
+  if (dtype.includes('float16') || dtype === 'fp16' || dtype === 'half') return 'FP16';
+
+  // Directory-name fallbacks: Unlimited-SVG-bf16, ...-fp16, ...-8bit.
+  if (/(?:^|[-_.])(?:8[-_]?bit|int8|q8)(?:$|[-_.])/.test(name)) return '8-BIT';
+  if (/(?:^|[-_.])(?:bf16|bfloat16)(?:$|[-_.])/.test(name)) return 'BF16';
+  if (/(?:^|[-_.])(?:fp16|float16)(?:[-_.]|$)/.test(name)) return 'FP16';
+  return '8-BIT';
+}
+
+function healthLooksReal(health) {
+  if (!health) return false;
+  if (typeof health.real === 'boolean') return health.real;
+  const backend = String(health.backend || '').toLowerCase();
+  return !(backend.includes('fake') || backend.includes('demo'));
+}
+
+/**
+ * The top-bar chip label: `MLX · BF16`, `MLX · 8-BIT`, `DEMO`, `OFFLINE`.
+ * `real` may be supplied when the caller already resolved the backend kind.
+ */
+export function modelChipFromHealth(health, real) {
+  if (!health) return { text: 'OFFLINE', state: 'offline' };
+  const isReal = typeof real === 'boolean' ? real : healthLooksReal(health);
+  if (!isReal) return { text: 'DEMO', state: 'demo' };
+  const model = health.model && typeof health.model === 'object' ? health.model : null;
+  return { text: `MLX · ${modelDtypeLabel(model)}`, state: 'local' };
+}
+
+export function modelName(model) {
+  if (!model || typeof model !== 'object') return 'model';
+  return String(model.name || model.id || 'model');
+}
+
+/** Prefer the server-formatted size; fall back to bytes. */
+export function modelSizeText(model) {
+  if (!model || typeof model !== 'object') return '—';
+  const human = typeof model.size_human === 'string' ? model.size_human.trim() : '';
+  if (human) return human;
+  return fmt.bytes(model.size_bytes);
+}
+
+export function modelSourceText(model) {
+  if (!model || typeof model !== 'object') return '—';
+  if (model.valid === false) return 'invalid';
+  const source = String(model.source || '').trim().toLowerCase();
+  if (source === 'converted') return 'converted';
+  if (source === 'community') return 'community';
+  return source || '—';
+}
+
+/**
+ * Generation gate. A model switch or a conversion makes the single generation
+ * thread (or the converter) unavailable, so tracing is disabled until ready.
+ */
+export function generationGate({ health = null, converting = null, selecting = false } = {}) {
+  const state = health && health.model ? String(health.model.state || '').toLowerCase() : '';
+  if (state === 'switching') return { blocked: true, code: 'switching', reason: SWITCHING_NOTICE };
+  if (state === 'loading') return { blocked: true, code: 'loading', reason: LOADING_NOTICE };
+  if (converting) return { blocked: true, code: 'converting', reason: CONVERTING_NOTICE };
+  if (selecting) return { blocked: true, code: 'selecting', reason: LOADING_NOTICE };
+  return { blocked: false, code: '', reason: '' };
+}
+
+/** True while Convert / Use must stay disabled. */
+export function modelsControlBusy({
+  running = false,
+  externalBusy = false,
+  health = null,
+  converting = null,
+  selecting = false,
+} = {}) {
+  if (running || externalBusy || selecting || converting) return true;
+  return generationGate({ health }).blocked;
+}
+
+export function conversionPhaseIndex(phase) {
+  const key = String(phase || '')
+    .trim()
+    .toLowerCase();
+  return CONVERSION_PHASES.findIndex((entry) => entry.id === key);
+}
+
+export function conversionPhaseLabel(phase) {
+  const index = conversionPhaseIndex(phase);
+  return index === -1 ? 'Starting' : CONVERSION_PHASES[index].label;
+}
+
+/** Class-state for one stepper dot: done / active / error / cancelled / pending. */
+export function conversionStepState(index, currentIndex, status = 'running') {
+  const i = Number(index);
+  const current = Number.isFinite(Number(currentIndex)) ? Number(currentIndex) : -1;
+  const state = String(status || '');
+  if (!Number.isFinite(i) || i < 0) return 'pending';
+  if (state === 'done') return 'done';
+  if (state === 'idle') return 'pending';
+  if (current < 0) return 'pending';
+  if (i < current) return 'done';
+  if (i > current) return 'pending';
+  if (state === 'error') return 'error';
+  if (state === 'cancelled') return 'cancelled';
+  if (state === 'running') return 'active';
+  return 'pending';
+}
+
+export function initialConversionState() {
+  return {
+    status: 'idle',
+    seq: 0,
+    dtype: '',
+    name: '',
+    out: '',
+    phase: '',
+    logs: [],
+    model: null,
+    error: null,
+  };
+}
+
+/**
+ * Fold one conversion SSE frame into a conversion view-state. Pure: returns
+ * the previous object unchanged for dropped frames. Sequence numbers are
+ * 1-based per conversion, matching the jobs stream.
+ */
+export function applyConversionEvent(prev, event) {
+  const base = prev && typeof prev === 'object' ? prev : initialConversionState();
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return base;
+  const type = typeof event.t === 'string' ? event.t : '';
+  if (!type) return base;
+
+  const seq = Number(event.seq);
+  const hasSeq = Number.isFinite(seq);
+  if (hasSeq && seq <= (Number(base.seq) || 0)) return base;
+
+  if (!['convert', 'phase', 'log', 'done', 'error', 'cancelled'].includes(type)) return base;
+
+  const next = {
+    ...base,
+    seq: hasSeq ? seq : Number(base.seq) || 0,
+    logs: Array.isArray(base.logs) ? base.logs.slice() : [],
+  };
+
+  switch (type) {
+    case 'convert': {
+      next.status = 'running';
+      if (typeof event.dtype === 'string' && event.dtype) next.dtype = event.dtype;
+      if (typeof event.name === 'string' && event.name) next.name = event.name;
+      if (typeof event.out === 'string' && event.out) next.out = event.out;
+      break;
+    }
+
+    case 'phase': {
+      const phase = String(event.phase || '')
+        .trim()
+        .toLowerCase();
+      if (conversionPhaseIndex(phase) !== -1) next.phase = phase;
+      next.status = 'running';
+      break;
+    }
+
+    case 'log': {
+      if (typeof event.text !== 'string' || !event.text) return base;
+      next.logs.push(event.text);
+      break;
+    }
+
+    case 'done': {
+      next.status = 'done';
+      next.model = event.model && typeof event.model === 'object' ? event.model : null;
+      if (!next.phase) next.phase = 'verify';
+      break;
+    }
+
+    case 'error': {
+      next.status = 'error';
+      next.error = {
+        code: String(event.code || 'internal'),
+        message: String(event.message || ''),
+      };
+      break;
+    }
+
+    case 'cancelled': {
+      next.status = 'cancelled';
+      break;
+    }
+
+    default:
+      break;
+  }
+
+  return next;
+}
+
+/** Split a GET /api/models payload into items plus the resolved active id. */
+export function normalizeModelList(payload) {
+  const items =
+    payload && Array.isArray(payload.items)
+      ? payload.items.filter((item) => item && typeof item === 'object')
+      : [];
+  let activeId =
+    payload && typeof payload.active === 'string'
+      ? payload.active
+      : payload && payload.active !== null && payload.active !== undefined
+        ? String(payload.active)
+        : '';
+  if (!activeId) {
+    const active = items.find((item) => item && item.active === true);
+    if (active) activeId = String(active.id || active.name || '');
+  }
+  return { items, activeId };
+}
+
+/**
+ * Render the installed-model list into `listEl`. DOM-only but document-free:
+ * everything is created from `listEl.ownerDocument`, so the same function is
+ * exercised by jsdom tests. Returns the created <li> elements.
+ */
+export function renderModelList(listEl, payload, options = {}) {
+  if (!listEl || typeof listEl.replaceChildren !== 'function') return [];
+  const doc = listEl.ownerDocument;
+  if (!doc) return [];
+
+  const onUse = typeof options.onUse === 'function' ? options.onUse : null;
+  const busy = Boolean(options.busy);
+  const selecting = options.selecting ? String(options.selecting) : '';
+  const { items, activeId } = normalizeModelList(payload);
+
+  listEl.replaceChildren();
+  const rows = [];
+
+  for (const model of items) {
+    const id = String(model.id || model.name || '');
+    const active = model.active === true || (id !== '' && id === activeId);
+    const valid = model.valid !== false;
+
+    const li = doc.createElement('li');
+    li.className = 'model-row';
+    li.dataset.id = id;
+    if (active) li.classList.add('is-active');
+    if (!valid) li.classList.add('is-invalid');
+
+    const marker = doc.createElement('span');
+    marker.className = 'model-marker';
+    marker.setAttribute('aria-hidden', 'true');
+
+    const body = doc.createElement('div');
+    body.className = 'model-body';
+
+    const nameRow = doc.createElement('div');
+    nameRow.className = 'model-name-row';
+
+    const name = doc.createElement('span');
+    name.className = 'model-name';
+    name.textContent = modelName(model);
+    nameRow.append(name);
+
+    if (active) {
+      const tag = doc.createElement('span');
+      tag.className = 'model-active';
+      tag.textContent = 'active';
+      nameRow.append(tag);
+    }
+    if (!valid) {
+      const tag = doc.createElement('span');
+      tag.className = 'model-bad';
+      tag.textContent = 'invalid';
+      nameRow.append(tag);
+    }
+
+    const meta = doc.createElement('div');
+    meta.className = 'model-meta';
+    for (const text of [modelDtypeLabel(model), modelSizeText(model), modelSourceText(model)]) {
+      const part = doc.createElement('span');
+      part.className = 'model-meta-item';
+      part.textContent = text;
+      meta.append(part);
+    }
+
+    body.append(nameRow, meta);
+    li.append(marker, body);
+
+    if (!active) {
+      const use = doc.createElement('button');
+      use.type = 'button';
+      use.className = 'btn btn-ghost model-use';
+      use.dataset.modelId = id;
+      use.dataset.invalid = valid ? 'false' : 'true';
+      use.textContent = selecting === id ? 'Loading…' : 'Use';
+      use.disabled = busy || !valid || selecting !== '';
+      use.title = !valid
+        ? 'This directory is not a valid model'
+        : busy
+          ? 'Wait for the current job to finish'
+          : `Use ${modelName(model)}`;
+      if (onUse) use.addEventListener('click', () => onUse(id, model));
+      li.append(use);
+    }
+
+    listEl.append(li);
+    rows.push(li);
+  }
+
+  return rows;
+}
+
+/** Copy for a failed POST /api/models/select. */
+export function modelSelectFailureCopy(status, payload) {
+  const code = payload && typeof payload.code === 'string' ? payload.code : '';
+  const detail = payload && typeof payload.detail === 'string' ? payload.detail.trim() : '';
+  const message = payload && typeof payload.message === 'string' ? payload.message.trim() : '';
+  if (status === 409) {
+    return 'The studio is busy — finish the running trace or conversion, then try again.';
+  }
+  if (status === 404) {
+    return 'That model is no longer on disk. Refresh the list and try again.';
+  }
+  if (status === 500) {
+    if (code === 'model_load_failed' || !code) {
+      if (detail) return `The model failed to load: ${detail}`;
+      if (message) return `The model failed to load: ${message}`;
+      return 'The model failed to load. Check the server log.';
+    }
+  }
+  return message || detail || `The model could not be switched (HTTP ${status}).`;
+}
+
+/** Copy for a failed POST /api/models/convert (non-SSE responses). */
+export function modelConvertFailureCopy(status, payload) {
+  const message = payload && typeof payload.message === 'string' ? payload.message.trim() : '';
+  const detail = payload && typeof payload.detail === 'string' ? payload.detail.trim() : '';
+  if (status === 409) {
+    return 'The studio is busy — another trace or conversion is running. Try again when it finishes.';
+  }
+  if (status === 404) {
+    return 'The converter endpoint is not available. Restart the studio and try again.';
+  }
+  return message || detail || `The conversion could not start (HTTP ${status}).`;
+}
+
+/** Copy for an in-band conversion `error` event. */
+export function conversionErrorCopy(error) {
+  const code = error && typeof error.code === 'string' ? error.code : '';
+  const message = error && typeof error.message === 'string' ? error.message.trim() : '';
+  if (message) return message;
+  if (code === 'converter_missing') {
+    return 'The converter is missing. Reinstall the app or run it from the repo checkout.';
+  }
+  if (code === 'conversion_failed') {
+    return 'The conversion failed. Check the log above for the last error.';
+  }
+  return 'The converter stopped unexpectedly.';
+}
+
+export default {
+  parseSse,
+  coalesceGrows,
+  isGrowth,
+  fmt,
+  FALLBACK_VIEWBOX,
+  MODEL_DTYPES,
+  CONVERSION_PHASES,
+  CONVERTING_NOTICE,
+  modelDtypeLabel,
+  modelChipFromHealth,
+  modelName,
+  modelSizeText,
+  modelSourceText,
+  generationGate,
+  modelsControlBusy,
+  conversionPhaseIndex,
+  conversionPhaseLabel,
+  conversionStepState,
+  initialConversionState,
+  applyConversionEvent,
+  normalizeModelList,
+  renderModelList,
+  modelSelectFailureCopy,
+  modelConvertFailureCopy,
+  conversionErrorCopy,
+};

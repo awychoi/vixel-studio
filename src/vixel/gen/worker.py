@@ -24,7 +24,9 @@ import queue
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from ..config import Settings
@@ -53,6 +55,29 @@ class JobHandle:
     id: str
     queue: asyncio.Queue[dict | None]
     cancel_event: threading.Event
+
+
+@dataclass(frozen=True)
+class _JobCommand:
+    """Run one generation job on the generation thread."""
+
+    handle: JobHandle
+    loop: asyncio.AbstractEventLoop
+    backend: Backend
+    image: PreparedImage | None
+    params: GenerationParams
+    source_png: bytes | None
+    demo: bool
+    snapshot: JobSnapshot
+
+
+@dataclass(frozen=True)
+class _SwitchCommand:
+    """Load a new checkpoint on the generation thread (MLX is thread-affine)."""
+
+    path: Path
+    loop: asyncio.AbstractEventLoop
+    future: asyncio.Future[None]
 
 
 class _EventSink:
@@ -93,6 +118,39 @@ def _short_error(exc: BaseException) -> str:
     return message
 
 
+def _clear_mlx_cache() -> None:
+    """Release MLX memory between checkpoints, without requiring mlx in tests."""
+    try:
+        import mlx.core as mx  # noqa: PLC0415 - optional dependency
+    except Exception:  # noqa: BLE001 - MLX is optional (fake/demo, CI)
+        return
+    try:
+        mx.clear_cache()
+    except Exception:  # noqa: BLE001 - cache cleanup is best effort
+        logger.debug("mx.clear_cache() failed during model switch", exc_info=True)
+
+
+def _backend_model_path(backend: Backend) -> Path | None:
+    """Best-effort checkpoint path for a backend, without loading it."""
+    describe = getattr(backend, "describe", None)
+    if callable(describe):
+        try:
+            data = describe()
+        except Exception:  # noqa: BLE001 - status metadata is best effort
+            data = None
+        if isinstance(data, dict):
+            raw = data.get("path")
+            if isinstance(raw, str) and raw.strip():
+                return Path(raw)
+    raw_path = getattr(backend, "model_dir", None)
+    if raw_path is not None:
+        try:
+            return Path(raw_path)
+        except TypeError:
+            return None
+    return None
+
+
 def _copy_snapshot(snapshot: JobSnapshot) -> JobSnapshot:
     """Return a consistent copy of a snapshot the worker may still be updating."""
     return replace(
@@ -113,11 +171,19 @@ class GeneratorService:
         demo_backend: Backend,
         settings: Settings,
         library: Library,
+        *,
+        backend_factory: Callable[[Path], Backend] | None = None,
     ) -> None:
         self.backend = backend
         self.demo_backend = demo_backend
         self.settings = settings
         self.library = library
+        # Constructed on the generation thread during select_model(); never on
+        # the event loop (MLX streams are thread-local).
+        self.backend_factory = backend_factory
+        self._active_model_path: Path | None = None
+        self._active_model_id: str | None = None
+        self._switching = False
 
         self._slot = threading.Lock()
         self._active: JobHandle | None = None
@@ -166,6 +232,16 @@ class GeneratorService:
         self._worker = worker
         worker.start()
 
+    def _remember_backend_identity(self, path: Path | None = None) -> None:
+        """Record the checkpoint the generation thread currently owns."""
+        resolved = path
+        if resolved is None:
+            resolved = _backend_model_path(self.backend)
+        with self._slot:
+            if resolved is not None:
+                self._active_model_path = Path(resolved)
+                self._active_model_id = Path(resolved).name
+
     def _worker_main(self) -> None:
         try:
             self.backend.load()
@@ -173,18 +249,35 @@ class GeneratorService:
                 raise BackendUnavailable("backend did not become ready after load()")
             self._model_state = "ready"
             self._model_detail = None
+            self._remember_backend_identity()
             logger.info("generation backend ready: %s", self.backend.describe())
         except Exception as exc:  # noqa: BLE001 - captured into status instead
             self._model_state = "error"
             self._model_detail = _short_error(exc)
+            # Keep the attempted path visible in health/model metadata.
+            self._remember_backend_identity()
             logger.warning("generation backend failed to load: %s", self._model_detail)
 
         while True:
             command = self._commands.get()
             if command is None:
                 return
+            if isinstance(command, _SwitchCommand):
+                # A switch failure belongs to its caller (the HTTP route) and
+                # must not kill the worker; _run_switch() handles it internally.
+                self._run_switch(command)
+                continue
             try:
-                self._run(*command)
+                self._run(
+                    command.handle,
+                    command.loop,
+                    command.backend,
+                    command.image,
+                    command.params,
+                    command.source_png,
+                    command.demo,
+                    command.snapshot,
+                )
             except Exception:  # noqa: BLE001 - one bad job must not kill the worker
                 logger.exception("unhandled error while running a generation job")
 
@@ -241,19 +334,49 @@ class GeneratorService:
         with self._slot:
             active_id = self._active_id
             busy = self._active is not None
+            backend = self.backend
+            model_state = self._model_state
+            detail = self._model_detail
+        describe = getattr(backend, "describe", None)
+        described: dict[str, Any] = {}
+        if callable(describe):
+            try:
+                value = describe()
+            except Exception:  # noqa: BLE001 - status must never fail
+                value = None
+            if isinstance(value, dict):
+                described = value
+        model: dict[str, Any] = {
+            "state": model_state,
+            "id": backend.id,
+            "detail": detail,
+        }
+        # Backends that know their checkpoint (MLX) expose the active model
+        # metadata; the demo/fake backend keeps the historical three-key shape.
+        for key in ("name", "path", "dtype", "bits"):
+            if key in described:
+                model[key] = described[key]
         return {
-            "backend": self.backend.id,
-            "real": self.backend.id != "demo",
-            "model": {
-                "state": self._model_state,
-                "id": self.backend.id,
-                "detail": self._model_detail,
-            },
+            "backend": backend.id,
+            "real": backend.id != "demo",
+            "model": model,
             "busy": busy,
             "job": active_id,
             "uptime": int(time.monotonic() - self._t0),
             "library_count": self.library.count(),
         }
+
+    @property
+    def active_model_path(self) -> Path | None:
+        """Checkpoint directory currently loaded by the generation thread."""
+        with self._slot:
+            return self._active_model_path
+
+    @property
+    def active_model_id(self) -> str | None:
+        """Directory name of the active checkpoint (``None`` for fake/demo)."""
+        with self._slot:
+            return self._active_model_id
 
     # ---------------------------------------------------------------- jobs
 
@@ -278,7 +401,13 @@ class GeneratorService:
                 )
             if self._active is not None:
                 raise Busy(self._active.id)
+            if self._switching:
+                raise Busy(None)
 
+        if not demo and self._model_state == "error":
+            raise BackendUnavailable(
+                f"model is not ready: {self._model_detail or 'load failed'}"
+            )
         if not backend.ready():
             detail = ""
             describe = getattr(backend, "describe", None)
@@ -301,6 +430,8 @@ class GeneratorService:
                 raise BackendUnavailable("the generation service is shutting down")
             if self._active is not None:
                 raise Busy(self._active.id)
+            if self._switching:
+                raise Busy(None)
             job_id = uuid.uuid4().hex
             handle = JobHandle(
                 id=job_id,
@@ -318,7 +449,16 @@ class GeneratorService:
             self._active_id = job_id
             self._active_snapshot = snapshot
             self._commands.put(
-                (handle, loop, backend, image, params, source_png, demo, snapshot)
+                _JobCommand(
+                    handle=handle,
+                    loop=loop,
+                    backend=backend,
+                    image=image,
+                    params=params,
+                    source_png=source_png,
+                    demo=demo,
+                    snapshot=snapshot,
+                )
             )
         return handle
 
@@ -342,6 +482,94 @@ class GeneratorService:
                 return False
         handle.cancel_event.set()
         return True
+
+    # --------------------------------------------------------- model switch
+
+    async def select_model(self, path: Path) -> None:
+        """Switch checkpoints on the generation thread, then resolve.
+
+        The caller (HTTP route) awaits this; the actual ``load()`` happens on
+        the single ``vixel-generation`` thread because MLX streams are
+        thread-local. Raises :class:`Busy` when a job or another switch owns
+        the machine.
+        """
+        target = Path(path)
+        loop = asyncio.get_running_loop()
+        with self._slot:
+            if not self._started or self._stopping:
+                raise BackendUnavailable(
+                    "the generation service is not running"
+                    if not self._started
+                    else "the generation service is shutting down"
+                )
+            if self.backend_factory is None:
+                raise BackendUnavailable("model switching is not supported by this backend")
+            if self._active is not None:
+                raise Busy(self._active.id)
+            if self._switching:
+                raise Busy(None)
+            future: asyncio.Future[None] = loop.create_future()
+            self._switching = True
+            self._model_state = "switching"
+            self._model_detail = None
+            self._commands.put(_SwitchCommand(path=target, loop=loop, future=future))
+        await future
+
+    def _run_switch(self, command: _SwitchCommand) -> None:
+        """Worker-thread half of :meth:`select_model`; never raises."""
+        path = Path(command.path)
+        error: BaseException | None = None
+        with self._slot:
+            self._model_state = "switching"
+            self._model_detail = None
+        try:
+            factory = self.backend_factory
+            if factory is None:
+                raise BackendUnavailable("model switching is not supported by this backend")
+            new_backend = factory(path)
+            if new_backend is None:
+                raise BackendUnavailable("the backend factory returned no backend")
+            with self._slot:
+                old_backend = self.backend
+                # Drop the old checkpoint before building the next one so only
+                # one set of weights is resident during the switch.
+                self.backend = new_backend
+            del old_backend
+            _clear_mlx_cache()
+            new_backend.load()
+            if not new_backend.ready():
+                raise BackendUnavailable("backend did not become ready after load()")
+            with self._slot:
+                self._model_state = "ready"
+                self._model_detail = None
+                self._active_model_path = path
+                self._active_model_id = path.name
+            logger.info("generation backend switched to %s", path)
+        except Exception as exc:  # noqa: BLE001 - reported to the awaiting route
+            error = exc
+            with self._slot:
+                self._model_state = "error"
+                self._model_detail = _short_error(exc)
+            logger.warning("could not switch the generation backend to %s: %s", path, exc)
+        finally:
+            with self._slot:
+                self._switching = False
+
+            def settle() -> None:
+                if command.future.cancelled():
+                    return
+                try:
+                    if error is not None:
+                        command.future.set_exception(error)
+                    else:
+                        command.future.set_result(None)
+                except asyncio.InvalidStateError:  # pragma: no cover - already settled
+                    pass
+
+            try:
+                command.loop.call_soon_threadsafe(settle)
+            except RuntimeError:  # event loop shut down while loading
+                logger.debug("event loop closed before model switch completed")
 
     # ----------------------------------------------------------- worker loop
 

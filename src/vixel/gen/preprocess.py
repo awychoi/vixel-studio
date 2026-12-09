@@ -7,6 +7,11 @@ background with Pillow's bicubic resize.
 The prepared PNG bytes are the identity of the image: the SHA-256 digest is
 both the vision-cache key used by the MLX backend and the ``source_sha256``
 carried through the event protocol / library metadata.
+
+HEIC/HEIF (iPhone photos) and AVIF uploads are decoded through pillow-heif, a
+core dependency. They go through exactly the same flatten/letterbox/PNG path,
+so the prepared canvas and its SHA-256 are indistinguishable from a PNG upload
+of the same pixels.
 """
 
 from __future__ import annotations
@@ -43,19 +48,28 @@ SUPPORTED_FORMATS = frozenset(
         "ICO",
         "PPM",
         "TGA",
-        # Only usable when the optional pillow-heif opener was registered above.
-        "HEIC",
+        # pillow-heif reports HEIC/HEIF files as "HEIF" (there is no "HEIC"
+        # Image.format); AVIF is "AVIF". Keep all three for Pillow versions
+        # that use the container/extension name directly.
         "HEIF",
+        "HEIC",
+        "AVIF",
     }
 )
 
-# Optional HEIC/HEIF support (common for iPhone photos). Never required.
-try:  # pragma: no cover - depends on the optional package being installed
+# pillow-heif supplies the HEIC/HEIF codec (common for iPhone photos). It is a
+# core dependency now, but registration must never take the whole app down: if
+# the codec cannot load, those uploads are rejected with unsupported_format.
+try:  # pragma: no cover - exercised only by a broken pillow-heif install
     import pillow_heif  # type: ignore[import-not-found]
 
     pillow_heif.register_heif_opener()
-except Exception:  # noqa: BLE001 - optional dependency must never be fatal
-    pass
+except Exception as exc:  # noqa: BLE001 - a bad codec must never be fatal
+    logger.warning(
+        "pillow-heif is unavailable (%s: %s); HEIC/HEIF uploads will be rejected",
+        type(exc).__name__,
+        exc,
+    )
 
 
 class PreprocessError(ValueError):

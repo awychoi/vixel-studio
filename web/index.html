@@ -42,6 +42,13 @@
       <span id="backendLabel">Checking</span>
     </span>
     <span class="model-status" id="modelStatus" title="Model status">checking backend…</span>
+    <button type="button" class="btn btn-ghost btn-top" id="modelsBtn" aria-haspopup="dialog" aria-controls="modelsDialog" aria-expanded="false" aria-label="Models — manage local checkpoints" title="Manage local models">
+      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true">
+        <ellipse cx="8" cy="3.7" rx="4.8" ry="1.8"></ellipse>
+        <path d="M3.2 3.7v8.6c0 1 2.1 1.8 4.8 1.8s4.8-.8 4.8-1.8V3.7M3.2 8c0 1 2.1 1.8 4.8 1.8S12.8 9 12.8 8" stroke-linecap="round"></path>
+      </svg>
+      <span>Models</span>
+    </button>
     <button type="button" class="btn btn-ghost btn-top" id="demoBtn" title="Run a bundled demo trace" aria-label="Run demo trace">
       <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="M5.5 3.6v8.8L12.4 8 5.5 3.6Z" fill="currentColor"></path></svg>
       <span>Demo</span>
@@ -65,7 +72,7 @@
       <section class="rail-section">
         <div class="section-heading">
           <span class="eyebrow">Source image</span>
-          <span class="micro" id="imageHint">PNG · JPG · WEBP</span>
+          <span class="micro" id="imageHint">PNG · JPG · HEIC · WEBP</span>
         </div>
         <div class="drop-shell">
           <button type="button" class="dropzone" id="dropzone" aria-label="Choose an image to trace">
@@ -79,6 +86,7 @@
               </span>
               <span class="dz-copy">
                 <span class="dz-title">Drop an image</span>
+                <span class="dz-formats">PNG · JPG · HEIC · WEBP</span>
                 <span class="dz-hint">or click to browse · paste anywhere</span>
               </span>
             </span>
@@ -94,9 +102,9 @@
           <button type="button" class="file-clear" id="clearFile" aria-label="Remove selected image" hidden>
             <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7" stroke-linecap="round"></path></svg>
           </button>
-          <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+          <input type="file" id="fileInput" accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff,.heic,.heif,.avif" hidden>
         </div>
-        <p class="rail-note subtle" id="imageNote">2048 × 2048 trace canvas · EXIF handled locally</p>
+        <p class="rail-note subtle" id="imageNote">2048 × 2048 trace canvas · EXIF handled locally · HEIC supported</p>
         <div class="rail-notice" id="railNotice" role="status" aria-live="polite" hidden></div>
       </section>
 
@@ -142,6 +150,7 @@
     </div>
 
     <div class="rail-actions">
+      <p class="gate-notice" id="gateNotice" role="status" aria-live="polite" hidden>Converting a model — tracing resumes after</p>
       <button type="button" class="btn btn-cancel" id="cancelBtn" hidden>
         <span class="cancel-square" aria-hidden="true"></span>
         <span id="cancelLabel">Cancel trace</span>
@@ -209,6 +218,7 @@
             </svg>
             <h2 class="empty-title">Drop an image. Watch it become vector.</h2>
             <p class="empty-copy">Runs locally on your Mac. Nothing leaves this machine.</p>
+            <p class="empty-gate" id="emptyGateNotice" role="status" aria-live="polite" hidden>Converting a model — tracing resumes after</p>
             <button type="button" class="text-link" id="emptyDemoBtn">
               <span>Try the demo</span>
               <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M3 8h9m-3.5-3.5L12 8l-3.5 3.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
@@ -377,6 +387,97 @@
 
 <div class="scrim" id="scrim" hidden></div>
 <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+<dialog class="models-dialog" id="modelsDialog" role="dialog" aria-modal="true" aria-labelledby="modelsTitle" aria-describedby="modelsDesc">
+  <div class="models-shell">
+    <header class="models-head">
+      <div class="models-heading">
+        <span class="eyebrow">Models</span>
+        <h2 class="models-title" id="modelsTitle">Local checkpoints</h2>
+        <p class="models-desc" id="modelsDesc">One checkpoint is active at a time. Switching reloads MLX on the generation thread.</p>
+      </div>
+      <button type="button" class="icon-btn models-close" id="modelsClose" aria-label="Close models">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
+      </button>
+    </header>
+
+    <p class="models-status" id="modelsStatus" role="status" aria-live="polite" hidden></p>
+
+    <div class="models-scroll">
+      <section class="models-section" aria-labelledby="modelsListTitle">
+        <div class="section-row">
+          <h3 class="inspect-heading" id="modelsListTitle">Installed</h3>
+          <span class="inspect-meta" id="modelsMeta">loading…</span>
+        </div>
+        <p class="models-empty" id="modelsEmpty" hidden>No checkpoints found. Convert the official checkpoint below.</p>
+        <ul class="models-list" id="modelsList"></ul>
+      </section>
+
+      <section class="converter-card" aria-labelledby="converterTitle">
+        <div class="section-row">
+          <h3 class="inspect-heading" id="converterTitle">Convert to 16-bit</h3>
+          <span class="micro">one-time</span>
+        </div>
+        <p class="converter-copy">Downloads the official checkpoint (~6.7 GB), converts it to MLX on this Mac, keeps it locally.</p>
+
+        <fieldset class="dtype-field" id="dtypeField">
+          <legend class="sr-only">Conversion precision</legend>
+          <label class="dtype-option">
+            <input type="radio" name="convertDtype" value="bfloat16" checked>
+            <span class="dtype-radio" aria-hidden="true"></span>
+            <span class="dtype-body">
+              <span class="dtype-line">
+                <span class="dtype-name">bf16</span>
+                <span class="dtype-tag">recommended</span>
+              </span>
+              <span class="dtype-note">Best quality. Needs about 13 GB of RAM when loaded.</span>
+            </span>
+          </label>
+          <label class="dtype-option">
+            <input type="radio" name="convertDtype" value="float16">
+            <span class="dtype-radio" aria-hidden="true"></span>
+            <span class="dtype-body">
+              <span class="dtype-line">
+                <span class="dtype-name">fp16</span>
+                <span class="dtype-tag is-warn">experimental</span>
+              </span>
+              <span class="dtype-note">Slightly faster, but bright strokes can clip. Try bf16 first.</span>
+            </span>
+          </label>
+        </fieldset>
+
+        <p class="converter-note">Needs ~20 GB free disk while converting (≈6.7 GB download + ≈6.2 GB output). Generation pauses while a conversion runs.</p>
+
+        <div class="converter-actions">
+          <button type="button" class="btn converter-btn" id="convertBtn">Convert</button>
+          <span class="converter-hint" id="convertHint">Adds a local model · does not switch it</span>
+        </div>
+
+        <div class="convert-progress" id="convertProgress" hidden>
+          <ol class="phase-steps" id="phaseSteps">
+            <li class="phase-step" data-phase="download"><span class="phase-dot" aria-hidden="true"></span><span class="phase-name">Download</span></li>
+            <li class="phase-step" data-phase="patch"><span class="phase-dot" aria-hidden="true"></span><span class="phase-name">Patch</span></li>
+            <li class="phase-step" data-phase="convert"><span class="phase-dot" aria-hidden="true"></span><span class="phase-name">Convert</span></li>
+            <li class="phase-step" data-phase="verify"><span class="phase-dot" aria-hidden="true"></span><span class="phase-name">Verify</span></li>
+          </ol>
+          <div class="terminal-head">
+            <span class="micro">Converter log</span>
+            <span class="micro" id="convertElapsed">0:00.0</span>
+          </div>
+          <pre class="convert-terminal" id="convertTerminal" tabindex="0" aria-label="Live conversion log"></pre>
+          <div class="convert-actions">
+            <span class="convert-state" id="convertState" role="status" aria-live="polite">Starting…</span>
+            <span class="convert-actions-btns">
+              <button type="button" class="btn btn-ghost converter-small" id="convertUseBtn" hidden>Use model</button>
+              <button type="button" class="btn btn-cancel converter-small" id="convertCancelBtn">Cancel</button>
+            </span>
+          </div>
+          <p class="convert-error" id="convertError" role="alert" hidden></p>
+        </div>
+      </section>
+    </div>
+  </div>
+</dialog>
 
 <dialog class="confirm-dialog" id="confirmDialog" aria-labelledby="confirmTitle" aria-describedby="confirmCopy">
   <form method="dialog" class="confirm-body">

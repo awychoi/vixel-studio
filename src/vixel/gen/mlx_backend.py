@@ -33,7 +33,9 @@ The checkpoint ships ``unlimited_svg_mlx.py``, a proven runner for this exact
 4. Decode greedily (``temperature == 0``) or with categorical sampling, EOS 1,
    emitting text deltas through an incremental detokeniser.
 
-The prefill embeddings are optionally cached under ``cache_dir/<sha256>.safetensors``
+The prefill embeddings are optionally cached under
+``cache_dir/<checkpoint>/<sha256>.safetensors`` (per model, so switching checkpoints
+can never reuse another model's embeddings).
 so a repeat of the same image skips the 3-4 s vision encode. Set
 ``VIXEL_VISION_CACHE=0`` to disable.
 """
@@ -352,6 +354,8 @@ class MLXBackend:
         self._model_path: Path | None = None
         self._loaded = False
         self._error: str | None = None
+        self._meta_path: Path | None = None
+        self._meta: dict[str, Any] = {}
         self.last_vision_tokens: int | None = None
         self.last_prompt_tokens: int | None = None
         self.warning: str | None = None
@@ -454,14 +458,65 @@ class MLXBackend:
     def ready(self) -> bool:
         return self._loaded and self._model is not None and self._processor is not None
 
+    def _describe_path(self) -> Path:
+        """The checkpoint directory this backend is showing in metadata.
+
+        Before ``load()`` this resolves the same way :meth:`_resolve_checkpoint`
+        does (the directory itself, else the first valid child) so health shows
+        a real model name/path instead of the container ``models/`` directory.
+        """
+        if self._model_path is not None:
+            return self._model_path
+        root = self.model_dir
+
+        def looks_like_checkpoint(path: Path) -> bool:
+            try:
+                return (path / "config.json").is_file() and any(
+                    weight.is_file() for weight in path.glob("*.safetensors")
+                )
+            except OSError:
+                return False
+
+        try:
+            if looks_like_checkpoint(root):
+                return root
+            if root.is_dir():
+                for child in sorted(root.iterdir()):
+                    if not child.is_symlink() and looks_like_checkpoint(child):
+                        return child
+        except OSError:
+            pass
+        return root
+
+    def _checkpoint_metadata(self, path: Path) -> dict[str, Any]:
+        if self._meta_path == path:
+            return self._meta
+        metadata: dict[str, Any] = {"dtype": None, "bits": None, "group_size": None}
+        try:
+            from ..models import read_checkpoint_metadata
+
+            metadata.update(read_checkpoint_metadata(path))
+        except Exception:  # noqa: BLE001 - metadata is descriptive only
+            logger.debug("could not read checkpoint metadata from %s", path, exc_info=True)
+        self._meta_path = path
+        self._meta = metadata
+        return metadata
+
     def describe(self) -> dict:
+        path = self._describe_path()
+        metadata = self._checkpoint_metadata(path)
         data: dict[str, Any] = {
             "id": self.id,
-            "model": self._model_path.name if self._model_path else self.model_dir.name,
-            "path": str(self._model_path or self.model_dir),
+            "name": path.name,
+            "model": path.name,
+            "path": str(path),
             "loaded": self.ready(),
             "embedding_cache": self._cache_enabled(),
+            "dtype": metadata.get("dtype"),
+            "bits": metadata.get("bits"),
         }
+        if metadata.get("group_size") is not None:
+            data["group_size"] = metadata["group_size"]
         if self.last_vision_tokens is not None:
             data["vision_tokens"] = self.last_vision_tokens
         if self.warning:
@@ -591,7 +646,8 @@ class MLXBackend:
         np: Any,
     ) -> tuple[Any, Any, int | None, bool]:
         """Return (inputs_embeds, input_ids, vision_tokens, cache_hit)."""
-        cache_path = self.cache_dir / f"{image.sha256}.safetensors"
+        cache_slug = (self._model_path or self.model_dir).name
+        cache_path = self.cache_dir / cache_slug / f"{image.sha256}.safetensors"
         if self._cache_enabled():
             hit = self._load_cached_embeddings(cache_path, mx, np)
             if hit is not None:

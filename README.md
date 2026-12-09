@@ -46,7 +46,7 @@ You can also double-click **`run.command`** in Finder (or run `./run.command`). 
 ## Getting the model
 
 Weights are **not** in the repo (`models/`, `library/`, and `artifacts/` are gitignored).
-There are two supported paths.
+There are three supported paths.
 
 ### Option A — fetch the community 8-bit conversion (fast path)
 
@@ -68,14 +68,26 @@ Pinning `--revision` is recommended once you have a known-good conversion.
 uv sync --extra dev --extra mlx
 .venv/bin/python tools/convert_model.py --dry-run
 .venv/bin/python tools/convert_model.py                 # 8-bit, group size 64
-.venv/bin/python tools/convert_model.py --bf16          # unquantized
+.venv/bin/python tools/convert_model.py --bf16          # bf16 (alias for --dtype bfloat16)
+.venv/bin/python tools/convert_model.py --dtype float16 # fp16 (experimental)
+.venv/bin/python tools/convert_model.py --dtype float32 # fp32 (diagnostics)
 ```
 
 The converter snapshots `baidu/Unlimited-SVG`, copies it to `models/_convert/patched`,
-backs up and patches `config.json` (`model_type -> "deepseekocr"`), prints the exact diff,
-runs `mlx_vlm.convert`, verifies the output, and writes `models/manifest.json` with the
-size and sha256 of the largest safetensors file. The config patch is a compatibility bet:
-verify the result with `tools/parity.py` and `uv run vixel selftest` before trusting it.
+backs up and patches `config.json` (sets `model_type` to `"deepseekocr"`, sets
+`architectures` to `["DeepseekOCRForCausalLM"]`, and drops the custom `auto_map`), then
+forces `processor_class` to `DeepseekOCRProcessor` in both `tokenizer_config.json` and
+`processor_config.json` while keeping the 2048/no-crop preprocessing values. It prints
+every change, runs `mlx_vlm.convert`, verifies the config and processor sidecars, and
+writes `models/manifest.json` with the size and sha256 of the largest safetensors file.
+Without the processor patch, `mlx_vlm.load` fails with "Unrecognized processing class".
+On success it also writes
+`<out>/.vixel-model.json`, which marks the directory as `source: "converted"` in the model
+list. Default output directories are `models/Unlimited-SVG-8bit` (8-bit),
+`models/Unlimited-SVG-bf16` (`--bf16`/`--dtype bfloat16`),
+`models/Unlimited-SVG-fp16` (`--dtype float16`), and `models/Unlimited-SVG-fp32`
+(`--dtype float32`). The config patch is a compatibility bet: verify the result with
+`tools/parity.py` and `uv run vixel selftest` before trusting it.
 
 **8-bit vs bf16.** The 8-bit build is about 3.7 GB of weights, loads faster, and is the
 default. bf16 is roughly twice the size and the closest to upstream. On this MoE, bf16
@@ -83,6 +95,29 @@ may be closer in speed to 8-bit than the size difference suggests: decode is dom
 weight reads through a small active path, and the 129k-token `lm_head`, not by raw FLOPs.
 For quality-sensitive work, A/B the two on your own images rather than assuming bf16 is
 always better (see [docs/MODEL.md](docs/MODEL.md)).
+
+### Build a 16-bit model in the app
+
+Once the studio is running, open **Models** in the top bar → **Convert**, then choose
+`bf16` (recommended) or `fp16` (experimental). The app runs `tools/convert_model.py` in
+the background and streams the phase and console output into the dialog. It downloads the
+~6.7 GB upstream checkpoint and needs room for the working copy plus the converted
+output, so budget disk accordingly. Generation is paused while the conversion runs and
+resumes when it finishes; the new checkpoint then appears in the model list — choose
+**Use** to switch to it.
+
+![Converting an fp16 checkpoint in the Models dialog](docs/assets/models.jpg)
+
+`bf16` is the faithful 16-bit reference and the mode to use for quality comparisons.
+`fp16` is experimental: it has the same ~6.7 GB weight footprint but a narrower exponent
+range. It converted, loaded and decoded correctly here (109 tok/s, valid SVG), but A/B it
+against `bf16` on your own fixtures before trusting it.
+
+Measured on this M1 Max: **8-bit ~160 tok/s / 5.7 GB peak, bf16 ~113 tok/s / 8.3 GB,
+fp16 ~109 tok/s / 8.3 GB**. Switching checkpoints is live (no server restart) and takes
+about 1.5 s; the vision-embedding cache is namespaced per checkpoint so the variants never
+mix embeddings. Both modes use the same config/processor
+compatibility patches as the CLI path, so verify with `tools/parity.py`.
 
 Start the studio against a specific checkpoint:
 
@@ -93,8 +128,9 @@ VIXEL_MODEL_DIR=models/Unlimited-SVG-bf16 uv run vixel serve
 ## Using the studio
 
 1. Run `uv run vixel serve` (or demo) and open the printed URL.
-2. Drop, paste, or choose an image. It is EXIF-transposed, alpha-flattened onto white,
-   padded to 2048×2048 on gray `(127,127,127)`, and never cropped.
+2. Drop, paste, or choose an image — PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC/HEIF
+   (iPhone photos), or AVIF. It is EXIF-transposed, alpha-flattened onto white, padded to
+   2048×2048 on gray `(127,127,127)`, and never cropped.
 3. Pick a temperature. Charts and diagrams work best near greedy (`0`–`0.3`); photos
    often need `0.5`–`0.8` to break repetition loops. The model supports up to 30,000 new
    tokens; the studio's default request cap is 20,000 (`Settings.max_tokens`).
@@ -175,7 +211,7 @@ More: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · model/preprocessing detail
 | **Vision tokens != 1024** | The backend records a warning and `tools/parity.py` prints the observed count. The conversion or preprocessing does not match the expected vision prefix. Re-run parity, inspect the conversion/config, and do not trust that output. |
 | **Loops or repetition** | Raise temperature for photos (0.5–0.8); keep charts near 0–0.3. Lower `max_tokens` if a run is going in circles and cancel it. |
 | **Truncated/invalid SVG** | The model hit the 30,000-token ceiling, emitted a loop, or stopped early. The studio auto-closes tags and validates; if `valid=false`, try a lower temperature/higher max_tokens, or a simpler image. |
-| **HEIC/HEIF upload rejected** | Pillow needs the optional `pillow-heif` opener; without it, convert the photo to PNG/JPEG first. |
+| **HEIC/HEIF/AVIF upload rejected** | These formats ship with the app (`pillow-heif` is a core dependency). If one is rejected, re-run `uv sync --extra dev`, check the file is not truncated or over the upload cap, and convert to PNG/JPEG as a fallback. |
 | **Busy (409)** | One job at a time by design. Wait for the current job to finish or cancel it. |
 
 ## Model facts and license
