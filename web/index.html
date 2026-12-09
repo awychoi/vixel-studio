@@ -30,7 +30,7 @@
   </div>
 
   <div class="status-cluster">
-    <span class="status-pill" id="statusPill" data-state="idle" role="status" aria-live="polite" title="Studio status">
+    <span class="status-pill" id="statusPill" data-state="idle" title="Studio status">
       <span class="status-dot" aria-hidden="true"></span>
       <span id="statusText">Idle</span>
     </span>
@@ -72,10 +72,10 @@
       <section class="rail-section">
         <div class="section-heading">
           <span class="eyebrow">Source image</span>
-          <span class="micro" id="imageHint">PNG · JPG · HEIC · WEBP</span>
+          <span class="micro" id="imageHint">PNG · JPG · HEIC · AVIF · WEBP</span>
         </div>
         <div class="drop-shell">
-          <button type="button" class="dropzone" id="dropzone" aria-label="Choose an image to trace">
+          <button type="button" class="dropzone" id="dropzone" aria-label="Choose an image to trace" aria-describedby="previewError">
             <span class="dz-face dz-idle">
               <span class="dz-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
@@ -86,7 +86,7 @@
               </span>
               <span class="dz-copy">
                 <span class="dz-title">Drop an image</span>
-                <span class="dz-formats">PNG · JPG · HEIC · WEBP</span>
+                <span class="dz-formats">PNG · JPG · HEIC · AVIF · WEBP</span>
                 <span class="dz-hint">or click to browse · paste anywhere</span>
               </span>
             </span>
@@ -104,7 +104,10 @@
           </button>
           <input type="file" id="fileInput" accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff,.heic,.heif,.avif" hidden>
         </div>
-        <p class="rail-note subtle" id="imageNote">2048 × 2048 trace canvas · EXIF handled locally · HEIC supported</p>
+        <div class="image-error" id="previewError" role="alert" hidden></div>
+        <p class="rail-note subtle" id="imageNote">2048² model input · EXIF handled locally · HEIC &amp; AVIF supported</p>
+        <p class="rail-alpha" id="alphaNote" hidden>Transparent areas are flattened onto white before tracing.</p>
+        <p class="rail-note subtle source-context" id="sourceContext" hidden>Input for the next run</p>
         <div class="rail-notice" id="railNotice" role="status" aria-live="polite" hidden></div>
       </section>
 
@@ -128,15 +131,23 @@
             <label for="maxTokens">Max tokens</label>
           </div>
           <div class="select-shell">
-            <select id="maxTokens">
+            <select id="maxTokens" aria-describedby="maxTokensHint">
+              <option value="1000">1,000</option>
+              <option value="1500">1,500</option>
+              <option value="2000">2,000</option>
+              <option value="2500">2,500</option>
               <option value="4000">4,000</option>
+              <option value="6000">6,000</option>
               <option value="8000">8,000</option>
               <option value="12000">12,000</option>
               <option value="20000" selected>20,000</option>
               <option value="30000">30,000</option>
+              <option value="custom">Custom…</option>
             </select>
             <svg viewBox="0 0 12 8" width="10" height="7" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
           </div>
+          <input type="number" id="customTokens" class="text-input token-input" inputmode="numeric" min="256" max="30000" step="1" placeholder="256–30000" aria-label="Custom max tokens (256 to 30000)" aria-describedby="maxTokensHint" hidden>
+          <p class="hint" id="maxTokensHint">Cap on generated tokens; shorter outputs may still be valid.</p>
         </div>
 
         <div class="control">
@@ -218,6 +229,15 @@
             </svg>
             <h2 class="empty-title">Drop an image. Watch it become vector.</h2>
             <p class="empty-copy">Runs locally on your Mac. Nothing leaves this machine.</p>
+            <p class="empty-spec">2048² model canvas → 1024² SVG export</p>
+            <button type="button" class="empty-choose" id="emptyChooseBtn">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
+                <circle cx="8.5" cy="9.5" r="1.6"></circle>
+                <path d="m4.5 17 4.6-4.6 3.3 3.2 2.7-2.4 4.4 3.8"></path>
+              </svg>
+              <span>Choose image</span>
+            </button>
             <p class="empty-gate" id="emptyGateNotice" role="status" aria-live="polite" hidden>Converting a model — tracing resumes after</p>
             <button type="button" class="text-link" id="emptyDemoBtn">
               <span>Try the demo</span>
@@ -227,7 +247,7 @@
 
           <div class="tracing-tag" id="tracingTag" hidden>
             <span class="pulse-dot" aria-hidden="true"></span>
-            <span>tracing</span>
+            <span id="tracingText">tracing</span>
           </div>
         </div>
       </div>
@@ -238,7 +258,9 @@
     <footer class="stage-foot">
       <div class="foot-status">
         <span class="foot-dot" id="canvasDot" aria-hidden="true"></span>
-        <span id="canvasMeta">2048² canvas · awaiting input</span>
+        <span id="canvasMeta" aria-describedby="validityHelp">2048² model canvas · awaiting input</span>
+        <span class="foot-badge" id="truncationBadge" hidden>TRUNCATED</span>
+        <span class="sr-only" id="validityHelp">“Valid SVG” means the file is well-formed XML, not that it faithfully matches the source image.</span>
       </div>
       <div class="foot-actions">
         <button type="button" class="btn btn-tool" id="downloadSvgBtn" disabled>
@@ -299,9 +321,10 @@
           </div>
         </div>
         <div class="stat-foot">
-          <span id="statBackend">backend · —</span>
+          <span id="statBackend" title="Checkpoint that produced this trace">backend · —</span>
           <span id="statBytes">0 B</span>
         </div>
+        <p class="inspect-note" id="truncationNote" hidden>Partial output — the model stopped before closing the SVG</p>
       </section>
 
       <section class="inspector-section">
@@ -396,7 +419,7 @@
         <h2 class="models-title" id="modelsTitle">Local checkpoints</h2>
         <p class="models-desc" id="modelsDesc">One checkpoint is active at a time. Switching reloads MLX on the generation thread.</p>
       </div>
-      <button type="button" class="icon-btn models-close" id="modelsClose" aria-label="Close models">
+      <button type="button" class="icon-btn models-close" id="modelsClose" aria-label="Close models" autofocus>
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
       </button>
     </header>
@@ -418,7 +441,7 @@
           <h3 class="inspect-heading" id="converterTitle">Convert to 16-bit</h3>
           <span class="micro">one-time</span>
         </div>
-        <p class="converter-copy">Downloads the official checkpoint (~6.7 GB), converts it to MLX on this Mac, keeps it locally.</p>
+        <p class="converter-copy">Downloads the official checkpoint (~6.7 GB), converts it to MLX on this Mac, and keeps it locally. This only adds a new checkpoint — it does not switch the active model; use it when you are ready.</p>
 
         <fieldset class="dtype-field" id="dtypeField">
           <legend class="sr-only">Conversion precision</legend>
@@ -428,6 +451,7 @@
             <span class="dtype-body">
               <span class="dtype-line">
                 <span class="dtype-name">bf16</span>
+                <span class="dtype-full">bfloat16</span>
                 <span class="dtype-tag">recommended</span>
               </span>
               <span class="dtype-note">Best quality. Needs about 13 GB of RAM when loaded.</span>
@@ -439,6 +463,7 @@
             <span class="dtype-body">
               <span class="dtype-line">
                 <span class="dtype-name">fp16</span>
+                <span class="dtype-full">float16</span>
                 <span class="dtype-tag is-warn">experimental</span>
               </span>
               <span class="dtype-note">Slightly faster, but bright strokes can clip. Try bf16 first.</span>
@@ -482,6 +507,7 @@
           <span class="micro" id="cleanupSize">—</span>
         </div>
         <p class="cleanup-copy" id="cleanupCopy">Abandoned conversions and their working copies are removed automatically when the next conversion finishes or the studio restarts.</p>
+        <p class="cleanup-detail" id="cleanupDetails">Clean up deletes partial conversion output, the converter’s working copy, and broken checkpoint folders. Valid checkpoints and the active model are never deleted. The cached download is optional.</p>
         <label class="cleanup-option">
           <input type="checkbox" id="cleanupDownloads">
           <span>Also remove the cached download (≈6.7 GB; the next conversion re-downloads it)</span>
@@ -499,7 +525,7 @@
   <form method="dialog" class="confirm-body">
     <span class="eyebrow" id="confirmKicker">Delete trace</span>
     <h2 class="confirm-title" id="confirmTitle">Remove this trace?</h2>
-    <p class="confirm-copy" id="confirmCopy">This removes the SVG and its source image from the local library. It cannot be undone.</p>
+    <p class="confirm-copy" id="confirmCopy">This removes the selected SVG and its source image from the local library. It cannot be undone.</p>
     <div class="confirm-actions">
       <button type="submit" class="btn btn-ghost" value="cancel" id="confirmCancel">Cancel</button>
       <button type="submit" class="btn btn-danger" value="confirm" id="confirmDelete">Delete</button>

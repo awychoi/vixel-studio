@@ -8,6 +8,7 @@ that package is being written in parallel.
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
 import io
 import logging
@@ -268,6 +269,24 @@ def _exception_code(exc: BaseException) -> str:
     return ""
 
 
+def _rejected_preprocess_error(exc: BaseException) -> UploadRejected:
+    """Map a preprocessing/decode failure onto the documented HTTP error."""
+    code = _exception_code(exc)
+    message = str(exc) or type(exc).__name__
+    if code == "unsupported_format":
+        return UploadRejected(code, message, 415)
+    if code == "image_too_large":
+        return UploadRejected(code, message, 413)
+    if code == "invalid_image":
+        return UploadRejected(code, message, 400)
+    if isinstance(
+        exc,
+        (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError),
+    ):
+        return UploadRejected("invalid_image", message, 400)
+    return UploadRejected("internal", f"image preprocessing failed: {message}", 500)
+
+
 async def _preprocess_upload(data: bytes) -> Any:
     """Run the core preprocessor off the event loop and normalise its errors."""
     try:
@@ -278,20 +297,20 @@ async def _preprocess_upload(data: bytes) -> Any:
     try:
         return await run_in_threadpool(preprocess_image, data)
     except Exception as exc:
-        code = _exception_code(exc)
-        message = str(exc) or type(exc).__name__
-        if code == "unsupported_format":
-            raise UploadRejected(code, message, 415) from exc
-        if code == "image_too_large":
-            raise UploadRejected(code, message, 413) from exc
-        if code == "invalid_image":
-            raise UploadRejected(code, message, 400) from exc
-        if isinstance(
-            exc,
-            (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError),
-        ):
-            raise UploadRejected("invalid_image", message, 400) from exc
-        raise UploadRejected("internal", f"image preprocessing failed: {message}", 500) from exc
+        raise _rejected_preprocess_error(exc) from exc
+
+
+async def _preview_upload(data: bytes) -> Any:
+    """Run the preview decoder off the event loop and normalise its errors."""
+    try:
+        from ..gen.preprocess import preview_image
+    except Exception as exc:  # pragma: no cover - core not importable yet
+        raise UploadRejected("internal", f"image previewing is unavailable: {exc}", 500) from exc
+
+    try:
+        return await run_in_threadpool(preview_image, data)
+    except Exception as exc:
+        raise _rejected_preprocess_error(exc) from exc
 
 
 def _library_source(data: bytes, fallback: bytes | None = None) -> bytes | None:
@@ -734,6 +753,54 @@ def create_app(
         if not cancelled:
             return _not_found("no conversion is running")
         return {"ok": True}
+
+    @app.post("/api/preview")
+    async def preview_upload(request: Request) -> Any:
+        """Return a small PNG data URL plus the source dimensions and alpha flag.
+
+        This is the browser-facing decoder for formats Chromium cannot read
+        (HEIC/HEIF/AVIF/TIFF). It shares the upload size cap and the
+        ``invalid_image``/``unsupported_format``/``image_too_large`` error
+        semantics with ``/api/jobs`` but touches no job, model, or library
+        state, so it is safe while a trace is running.
+        """
+        current_settings = request.app.state.settings
+        max_upload_bytes = _upload_limit_bytes(current_settings)
+        too_large = f"image exceeds the {current_settings.max_upload_mb} MB upload limit"
+        try:
+            form = await _parse_job_form(
+                request, max_upload_bytes + FORM_ENVELOPE_ALLOWANCE
+            )
+        except _BodyTooLarge:
+            return _error_response(413, "image_too_large", too_large)
+        except Exception as exc:
+            logger.warning("could not parse the preview form: %s", exc)
+            return _error_response(400, "invalid_image", "could not parse the multipart form")
+        try:
+            upload = form.get("image")
+            if not isinstance(upload, UploadFile):
+                return _error_response(400, "invalid_image", "an image file is required")
+            data = await upload.read(max_upload_bytes + 1)
+            if len(data) > max_upload_bytes:
+                return _error_response(413, "image_too_large", too_large)
+            if not data:
+                return _error_response(400, "invalid_image", "the uploaded image is empty")
+
+            try:
+                preview = await _preview_upload(data)
+            except UploadRejected as exc:
+                return _error_response(exc.status_code, exc.code, exc.message)
+
+            return {
+                "ok": True,
+                "width": int(preview.width),
+                "height": int(preview.height),
+                "alpha": bool(preview.alpha),
+                "preview": "data:image/png;base64,"
+                + base64.b64encode(preview.png).decode("ascii"),
+            }
+        finally:
+            await form.close()
 
     @app.post("/api/jobs")
     async def create_job(request: Request) -> Any:

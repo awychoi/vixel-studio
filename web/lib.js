@@ -626,6 +626,550 @@ export function conversionErrorCopy(error) {
   return 'The converter stopped unexpectedly.';
 }
 
+/* ------------------------------------------------------------------ */
+/* Source preview                                                      */
+/* ------------------------------------------------------------------ */
+
+export const ALPHA_NOTE =
+  'Transparent areas are flattened onto white before tracing.';
+export const PREVIEW_FALLBACK_NOTE =
+  'Previewed in the browser. HEIC and AVIF previews need a current studio server.';
+
+/** Validate the JSON body returned by POST /api/preview. */
+export function normalizePreviewPayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  if (payload.ok === false) return null;
+  const width = Number(payload.width);
+  const height = Number(payload.height);
+  const preview = typeof payload.preview === 'string' ? payload.preview.trim() : '';
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  if (!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(preview)) return null;
+  return {
+    width: Math.round(width),
+    height: Math.round(height),
+    alpha: payload.alpha === true,
+    preview,
+  };
+}
+
+/** Older servers do not expose /api/preview; those may fall back to the browser. */
+export function previewEndpointUnavailable(status) {
+  return [404, 405, 501].includes(Number(status));
+}
+
+export function previewFailureCopy(status, payload) {
+  const message =
+    payload && typeof payload.message === 'string' ? payload.message.trim() : '';
+  const code = payload && typeof payload.code === 'string' ? payload.code : '';
+  if (status === 413 || code === 'image_too_large') {
+    return message || 'That image is too large for the studio upload limit.';
+  }
+  if (status === 415 || code === 'unsupported_format') {
+    return message || 'That image format is not supported by the preview decoder.';
+  }
+  if (status === 400 || code === 'invalid_image') {
+    return message || 'That image could not be read. Try PNG, JPG, HEIC, or AVIF.';
+  }
+  return message || `The preview could not be prepared (HTTP ${status || 'unknown'}).`;
+}
+
+/**
+ * Source-panel metadata line. Shows real server dimensions, not the object
+ * URL's natural size, while a preview is loading or after it failed.
+ */
+export function previewMetaText({
+  status = 'idle',
+  width = 0,
+  height = 0,
+  bytes = 0,
+  fallback = false,
+} = {}) {
+  const size = Number.isFinite(Number(bytes)) && Number(bytes) > 0 ? fmt.bytes(bytes) : '';
+  if (status === 'loading') return size ? `${size} · preparing preview…` : 'preparing preview…';
+  if (status === 'error') {
+    return size ? `${size} · preview unavailable` : 'preview unavailable';
+  }
+  if (status === 'ready' && Number(width) > 0 && Number(height) > 0) {
+    return [
+      `${fmt.number(width)} × ${fmt.number(height)}`,
+      size,
+      fallback ? 'browser preview' : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  }
+  return size || 'preparing preview…';
+}
+
+/** The rail's source context label while a saved trace is on the canvas. */
+export function loadedSourceLabel(hasSource) {
+  return hasSource ? 'Input from the loaded trace' : 'Input for the next run';
+}
+
+/* ------------------------------------------------------------------ */
+/* Canvas labels                                                       */
+/* ------------------------------------------------------------------ */
+
+/** "0 0 1024 1024" -> "1024²"; non-square -> "1024 × 768"; invalid -> "". */
+export function formatSvgSize(viewBox) {
+  const parts = String(viewBox || '')
+    .trim()
+    .split(/[\s,]+/)
+    .map(Number);
+  if (
+    parts.length !== 4 ||
+    !parts.every(Number.isFinite) ||
+    parts[2] <= 0 ||
+    parts[3] <= 0
+  ) {
+    return '';
+  }
+  const dim = (n) => (Number.isInteger(n) ? String(n) : String(Number(n.toFixed(2))));
+  const width = dim(parts[2]);
+  const height = dim(parts[3]);
+  return width === height ? `${width}²` : `${width} × ${height}`;
+}
+
+export const MODEL_CANVAS_LABEL = '2048² model canvas';
+
+/**
+ * Stage-footer text. The 2048² source/model canvas and the exported SVG size
+ * are always labelled separately so a 2048→1024 root swap never looks like a
+ * silent change of the input.
+ */
+export function canvasFooterText({
+  running = false,
+  finalSvg = false,
+  elements = 0,
+  invalid = false,
+  hasSource = false,
+  viewBox = '',
+  sourceState = 'none',
+} = {}) {
+  const size = formatSvgSize(viewBox);
+  if (running) {
+    return size ? `SOURCE 2048² · SVG ${size}` : 'SOURCE 2048² · SVG drawing…';
+  }
+  if (finalSvg) {
+    return [
+      `SVG ${size || 'unknown'}`,
+      `${fmt.number(elements)} elements`,
+      invalid ? 'invalid SVG' : 'valid SVG',
+    ].join(' · ');
+  }
+  if (sourceState === 'loading') return `${MODEL_CANVAS_LABEL} · preparing source…`;
+  if (sourceState === 'error') return `${MODEL_CANVAS_LABEL} · preview unavailable`;
+  if (sourceState === 'loaded') return `${MODEL_CANVAS_LABEL} · loaded trace input`;
+  if (elements > 0) {
+    return size ? `SOURCE 2048² · SVG draft ${size}` : 'SOURCE 2048² · SVG draft';
+  }
+  if (hasSource) return `${MODEL_CANVAS_LABEL} · ready to trace`;
+  return `${MODEL_CANVAS_LABEL} · awaiting input`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Trace readiness and status                                          */
+/* ------------------------------------------------------------------ */
+
+/** The Trace button gate, including the post-cancel health settle window. */
+export function traceAvailability({
+  online = false,
+  hasImage = false,
+  previewReady = false,
+  modelReady = false,
+  running = false,
+  externalBusy = false,
+  gateBlocked = false,
+  cancelPending = false,
+} = {}) {
+  return Boolean(
+    online &&
+      hasImage &&
+      previewReady &&
+      modelReady &&
+      !running &&
+      !externalBusy &&
+      !gateBlocked &&
+      !cancelPending,
+  );
+}
+
+/** Status-pill mapping shared by health polling and a 409 response. */
+export function statusView({
+  online = true,
+  running = false,
+  demo = false,
+  cancelPending = false,
+  externalBusy = false,
+  errorActive = false,
+  complete = false,
+} = {}) {
+  if (!online) {
+    return {
+      kind: 'error',
+      label: 'Error',
+      title: 'Studio server unreachable — the page is open, but /api is not answering',
+      busy: false,
+    };
+  }
+  if (running) {
+    return demo
+      ? { kind: 'demo', label: 'Demo', title: 'Demo trace running', busy: true }
+      : { kind: 'live', label: 'Live', title: 'Trace running', busy: true };
+  }
+  if (cancelPending) {
+    return {
+      kind: 'busy',
+      label: 'Cancelling',
+      title: 'Waiting for the studio to release the trace slot',
+      busy: true,
+    };
+  }
+  if (externalBusy) {
+    return {
+      kind: 'busy',
+      label: 'Busy',
+      title: 'Another trace is running in this studio',
+      busy: true,
+    };
+  }
+  if (errorActive) {
+    return { kind: 'error', label: 'Error', title: 'Last trace stopped with an error', busy: false };
+  }
+  if (complete) {
+    return { kind: 'complete', label: 'Complete', title: 'Trace complete', busy: false };
+  }
+  return { kind: 'idle', label: 'Idle', title: 'Studio idle', busy: false };
+}
+
+/* ------------------------------------------------------------------ */
+/* Truncation and saved-trace presentation                             */
+/* ------------------------------------------------------------------ */
+
+export const TRUNCATION_NOTE =
+  'Partial output — the model stopped before closing the SVG';
+export const VALIDITY_HELP =
+  '“Valid SVG” means the file is well-formed XML, not that it faithfully matches the source image.';
+export const TRUNCATION_WARNING =
+  'Output ended before </svg>; the partial SVG was closed automatically.';
+
+/** True when a done frame (or its stats) recorded a truncated generation. */
+export function isTruncatedDone(event) {
+  if (!event || typeof event !== 'object') return false;
+  if (event.truncated === true) return true;
+  return Boolean(event.stats && event.stats.truncated === true);
+}
+
+/**
+ * Library-card badge. Truncated output stays valid XML, but it must never
+ * read as the green "valid" fidelity claim.
+ */
+export function libraryBadge(item) {
+  const valid = !item || item.valid !== false;
+  const truncated = Boolean(item && item.truncated === true);
+  if (!valid) {
+    return {
+      text: 'invalid',
+      tone: 'invalid',
+      title: 'The saved SVG is not well-formed XML.',
+    };
+  }
+  if (truncated) {
+    return {
+      text: 'partial',
+      tone: 'partial',
+      title: 'Partial output — the model stopped before closing the SVG. Well-formed XML, not a fidelity rating.',
+    };
+  }
+  return { text: 'valid', tone: 'valid', title: VALIDITY_HELP };
+}
+
+export function downloadNotice({ truncated = false, format = 'SVG' } = {}) {
+  const kind = String(format || 'SVG').toUpperCase() === 'PNG' ? 'PNG' : 'SVG';
+  if (!truncated) return `${kind} downloaded.`;
+  return `Partial ${kind} downloaded — the model stopped before closing the SVG.`;
+}
+
+/** Checkpoint name shown on a library card (falls back for older payloads). */
+export function libraryModelName(item) {
+  const model = item && item.model;
+  const name = modelName(model);
+  if (name !== 'model') return name;
+  const backend = String((item && item.backend) || '').toLowerCase();
+  if (backend === 'demo' || backend === 'fake') return 'demo';
+  return backend || 'unknown model';
+}
+
+/** Inspector backend line: "MLX · BF16", never a hard-coded 8-BIT. */
+export function inspectorBackendText({ backend = '', model = null, real = true } = {}) {
+  const id = String(backend || '').toLowerCase();
+  if (real === false || id.includes('demo') || id.includes('fake')) return 'DEMO ENGINE';
+  if (!id && !model) return 'backend · —';
+  return `MLX · ${modelDtypeLabel(model)}`;
+}
+
+export function inspectorBackendTitle({ backend = '', model = null } = {}) {
+  const name = modelName(model);
+  const path = model && model.path ? String(model.path) : '';
+  if (name !== 'model' && path) return `${name} · ${path}`;
+  if (name !== 'model') return name;
+  return backend ? `backend: ${backend}` : 'No checkpoint metadata yet';
+}
+
+/** While the model writes <defs>, tokens can grow with zero drawable shapes. */
+export function streamPhaseHint({ running = false, phase = '', tokens = 0, elements = 0 } = {}) {
+  if (!running || String(phase || '') !== 'streaming') return '';
+  if (Number(tokens) > 0 && Number(elements) === 0) return 'Defining colors and paths…';
+  return '';
+}
+
+/* ------------------------------------------------------------------ */
+/* Max-token control                                                   */
+/* ------------------------------------------------------------------ */
+
+export const TOKEN_MIN = 256;
+export const TOKEN_MAX = 30000;
+export const FALLBACK_TOKEN_BUDGET = 20000;
+export const TOKEN_PRESETS = [1000, 1500, 2000, 2500, 4000, 6000, 8000, 12000, 20000, 30000];
+
+export function clampTokenBudget(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return null;
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  return Math.min(TOKEN_MAX, Math.max(TOKEN_MIN, Math.round(n)));
+}
+
+/** Decide whether a budget is one of the presets or needs the custom entry. */
+export function tokenSelection(value) {
+  const clamped = clampTokenBudget(value);
+  if (clamped === null) return { mode: 'preset', value: FALLBACK_TOKEN_BUDGET };
+  if (TOKEN_PRESETS.includes(clamped)) return { mode: 'preset', value: clamped };
+  return { mode: 'custom', value: clamped };
+}
+
+export function resolveTokenBudget(selection, custom) {
+  const value = String(selection) === 'custom' ? custom : selection;
+  return clampTokenBudget(value);
+}
+
+/* ------------------------------------------------------------------ */
+/* Conversion panel and cleanup state                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The conversion panel must not flip back to a stale "in progress" view after
+ * a cancel: a server payload can lag the terminal SSE frame.
+ */
+export function conversionPanelView({
+  status = 'idle',
+  converting = null,
+  settledUntilClear = false,
+} = {}) {
+  const localRunning = status === 'running';
+  const terminal = ['done', 'error', 'cancelled'].includes(status);
+  const suppressExternal = Boolean(converting) && terminal && settledUntilClear;
+  const external = Boolean(converting) && !localRunning && !suppressExternal;
+  return {
+    show: localRunning || terminal || external,
+    external,
+    localRunning,
+    suppressExternal,
+  };
+}
+
+/**
+ * Leftovers panel mapping. While a conversion runs the files are expected
+ * leftovers, not a clean state.
+ */
+export function cleanupView({
+  cleanup = null,
+  converting = false,
+  online = true,
+  includeDownloads = false,
+} = {}) {
+  const snapshot = cleanup && typeof cleanup === 'object' ? cleanup : null;
+  const active = Boolean(converting) || Boolean(snapshot && snapshot.conversion_active);
+  const orphanBytes = snapshot ? Number(snapshot.total_bytes) || 0 : 0;
+  const workBytes = snapshot ? Number(snapshot.work_bytes) || 0 : 0;
+  const downloadBytes = snapshot ? Number(snapshot.download_bytes) || 0 : 0;
+  const include = Boolean(includeDownloads);
+  const bytes = orphanBytes + (include ? downloadBytes : 0);
+  const stale = snapshot ? Number(snapshot.stale_runs) || 0 : 0;
+  const orphans =
+    snapshot && Array.isArray(snapshot.orphan_models) ? snapshot.orphan_models.length : 0;
+
+  if (!online) {
+    return {
+      size: '—',
+      copy: 'The studio server is unreachable.',
+      hint: 'Unavailable offline',
+      disabled: true,
+      downloadsDisabled: true,
+      converting: false,
+      bytes: 0,
+    };
+  }
+  if (active) {
+    const shown = bytes > 0 ? bytes : workBytes;
+    return {
+      size: shown > 0 ? fmt.bytes(shown) : 'converting…',
+      copy: 'Converting — leftovers are counted after the run.',
+      hint: 'Unavailable while converting',
+      disabled: true,
+      downloadsDisabled: true,
+      converting: true,
+      bytes: shown,
+    };
+  }
+  if (!snapshot) {
+    return {
+      size: '—',
+      copy: 'Open a running studio to inspect leftover conversion files.',
+      hint: 'Keeps every valid checkpoint',
+      disabled: true,
+      downloadsDisabled: true,
+      converting: false,
+      bytes: 0,
+    };
+  }
+
+  let copy;
+  if (orphanBytes > 0) {
+    copy =
+      `${stale} abandoned run${stale === 1 ? '' : 's'} and ` +
+      `${orphans} broken checkpoint${orphans === 1 ? '' : 's'} left on disk.`;
+  } else if (downloadBytes > 0 && include) {
+    copy = 'Only the cached download is selected.';
+  } else {
+    copy = 'No abandoned files.';
+  }
+  return {
+    size: bytes > 0 ? fmt.bytes(bytes) : 'clean',
+    copy,
+    hint: 'Keeps every valid checkpoint',
+    disabled: bytes <= 0,
+    downloadsDisabled: downloadBytes <= 0,
+    converting: false,
+    bytes,
+  };
+}
+
+/** Optimistic header count after a done frame; refreshLibrary reconciles it. */
+export function nextLibraryCount(current, items, savedId) {
+  const base = Math.max(0, Math.round(Number(current) || 0));
+  const id = savedId ? String(savedId) : '';
+  if (!id) return base;
+  const known =
+    Array.isArray(items) && items.some((entry) => entry && String(entry.id || '') === id);
+  return known ? base : base + 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Saved-trace copy                                                    */
+/* ------------------------------------------------------------------ */
+
+export function formatRelativeTime(created, now = Date.now()) {
+  const value = Number(created);
+  if (!Number.isFinite(value) || value <= 0) return 'saved';
+  const ms = value > 1e12 ? value : value * 1000;
+  const reference = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const seconds = Math.max(0, (reference - ms) / 1000);
+  if (seconds < 45) return 'just now';
+  if (seconds < 3600) return `${Math.max(1, Math.round(seconds / 60))}m ago`;
+  if (seconds < 86400) return `${Math.round(seconds / 3600)}h ago`;
+  if (seconds < 86400 * 7) return `${Math.round(seconds / 86400)}d ago`;
+  try {
+    return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  } catch {
+    return 'saved';
+  }
+}
+
+/**
+ * Unique, human-readable label for one saved trace: relative time + tokens
+ * (plus the title when the library provides one). Used for the card buttons
+ * so a screen-reader button list can tell two traces apart.
+ */
+export function libraryTraceLabel(item, now = Date.now()) {
+  const when = formatRelativeTime(item && item.created, now);
+  const whenPhrase = when === 'just now' ? 'just-saved' : when;
+  const tokens =
+    item && Number.isFinite(Number(item.tokens))
+      ? `${fmt.number(item.tokens)} tokens`
+      : 'unknown tokens';
+  const title =
+    item && typeof item.title === 'string' && item.title.trim() ? item.title.trim() : '';
+  const label = title ? ` “${title}”` : '';
+  return `${whenPhrase} trace${label}, ${tokens}`;
+}
+
+/** Accessible name for the Library card's open/load button. */
+export function libraryOpenLabel(item, now = Date.now()) {
+  return `Load ${libraryTraceLabel(item, now)}`;
+}
+
+/** Accessible name for the Library card's delete button. */
+export function libraryDeleteLabel(item, now = Date.now()) {
+  return `Delete ${libraryTraceLabel(item, now)}`;
+}
+
+/** Delete-confirmation copy naming the trace by time and token budget. */
+export function deleteTraceCopy(item, now = Date.now()) {
+  const when = formatRelativeTime(item && item.created, now);
+  const tokens =
+    item && Number.isFinite(Number(item.tokens))
+      ? `${fmt.number(item.tokens)} tokens`
+      : 'unknown tokens';
+  const title =
+    item && typeof item.title === 'string' && item.title.trim() ? item.title.trim() : '';
+  const label = title ? ` “${title}”` : '';
+  const whenPhrase = when === 'just now' ? 'just-saved' : when;
+  return `This deletes the ${whenPhrase} trace${label} (${tokens}) and its source image from the local library. It cannot be undone.`;
+}
+
+/**
+ * The single polite announcement shared by every terminal trace event.
+ * Visual toasts are marked aria-hidden so this stays the only one.
+ */
+export function terminalAnnouncement({
+  type = '',
+  elapsed = 0,
+  tokens = 0,
+  truncated = false,
+  invalid = false,
+  hasFrame = false,
+  reason = '',
+} = {}) {
+  if (type === 'cancelled') {
+    return hasFrame
+      ? 'Trace cancelled. The last painted frame is kept.'
+      : 'Trace cancelled.';
+  }
+  if (type === 'error' || type === 'failed') {
+    const text = String(reason || '').trim();
+    return text ? `Trace failed: ${text}` : 'Trace failed.';
+  }
+  if (invalid) return 'Trace finished, but the SVG failed validation.';
+  if (truncated) {
+    return `Trace complete — partial output, ${fmt.number(tokens)} tokens.`;
+  }
+  return `Trace complete — ${fmt.duration(elapsed)} · ${fmt.number(tokens)} tokens.`;
+}
+
+/**
+ * Drawer accessibility contract: an off-canvas drawer is inert and hidden
+ * from assistive technology whenever it is closed; an inline desktop drawer
+ * is never wrapped in either attribute.
+ */
+export function drawerA11yState({ drawer = false, open = false } = {}) {
+  const closed = Boolean(drawer) && !open;
+  return { inert: closed, ariaHidden: closed };
+}
+
 export default {
   parseSse,
   coalesceGrows,
@@ -652,4 +1196,43 @@ export default {
   modelSelectFailureCopy,
   modelConvertFailureCopy,
   conversionErrorCopy,
+  ALPHA_NOTE,
+  PREVIEW_FALLBACK_NOTE,
+  normalizePreviewPayload,
+  previewEndpointUnavailable,
+  previewFailureCopy,
+  previewMetaText,
+  loadedSourceLabel,
+  formatSvgSize,
+  MODEL_CANVAS_LABEL,
+  canvasFooterText,
+  traceAvailability,
+  statusView,
+  TRUNCATION_NOTE,
+  VALIDITY_HELP,
+  TRUNCATION_WARNING,
+  isTruncatedDone,
+  libraryBadge,
+  downloadNotice,
+  libraryModelName,
+  inspectorBackendText,
+  inspectorBackendTitle,
+  streamPhaseHint,
+  TOKEN_MIN,
+  TOKEN_MAX,
+  FALLBACK_TOKEN_BUDGET,
+  TOKEN_PRESETS,
+  clampTokenBudget,
+  tokenSelection,
+  resolveTokenBudget,
+  conversionPanelView,
+  cleanupView,
+  nextLibraryCount,
+  formatRelativeTime,
+  libraryTraceLabel,
+  libraryOpenLabel,
+  libraryDeleteLabel,
+  deleteTraceCopy,
+  terminalAnnouncement,
+  drawerA11yState,
 };

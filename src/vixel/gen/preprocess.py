@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+from dataclasses import dataclass
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -33,6 +34,11 @@ Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 TARGET_SIZE = (2048, 2048)
 PAD_COLOR = (127, 127, 127)
+
+#: Long-edge bound for the browser preview PNG. The preview is deliberately
+#: much smaller than the 2048 model canvas: it is only a thumbnail, never
+#: traced, and its PNG is returned inline as a data URL.
+PREVIEW_MAX_EDGE = 900
 
 # Formats we are willing to normalise. Pillow identifies a few exotic formats
 # we do not want to feed through the studio; report those as unsupported.
@@ -83,6 +89,23 @@ class PreprocessError(ValueError):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+@dataclass(frozen=True)
+class PreviewImage:
+    """A browser-safe thumbnail of an upload, plus its original geometry.
+
+    ``png`` is PNG bytes no larger than :data:`PREVIEW_MAX_EDGE` on the long
+    edge. It keeps an alpha channel when the source had one, so a transparent
+    upload renders transparently in the browser instead of on a flat colour.
+    ``width``/``height`` are the full-resolution, EXIF-corrected dimensions of
+    the source (before the thumbnail).
+    """
+
+    png: bytes
+    width: int
+    height: int
+    alpha: bool
 
 
 def _too_large(width: int, height: int) -> PreprocessError:
@@ -182,3 +205,79 @@ def preprocess_image(data: bytes) -> PreparedImage:
     except Exception as exc:  # noqa: BLE001 - convert unexpected failures to a code
         logger.exception("unexpected error while preprocessing an image")
         raise PreprocessError("internal", f"image preprocessing failed: {exc}") from exc
+
+
+def _decode_failure(exc: Exception) -> PreprocessError:
+    """Map a Pillow decode failure onto the protocol error codes."""
+    if isinstance(exc, Image.DecompressionBombError):
+        return PreprocessError("image_too_large", f"image is too large: {exc}")
+    if isinstance(exc, UnidentifiedImageError):
+        return PreprocessError("invalid_image", "could not identify image format")
+    if isinstance(exc, (OSError, ValueError)):
+        # Pillow raises OSError for truncated/corrupt data and ValueError for a
+        # few malformed headers; both are a bad upload rather than a bug.
+        return PreprocessError("invalid_image", f"could not decode image: {exc}")
+    logger.exception("unexpected error while previewing an image")
+    return PreprocessError("internal", f"image preprocessing failed: {exc}")
+
+
+def preview_image(data: bytes) -> PreviewImage:
+    """Decode an upload into a small, EXIF-corrected browser preview.
+
+    This is the ``/api/preview`` counterpart of :func:`preprocess_image`: it
+    validates the same formats and pixel budget but does no model work, adds no
+    letterbox padding, and never writes the 2048 canvas. The source's alpha
+    channel (or palette transparency) is preserved so transparent pixels stay
+    transparent in the returned PNG.
+
+    Raises :class:`PreprocessError` with a protocol error code. The caller
+    enforces the raw upload byte cap before calling this function.
+    """
+    if not data:
+        raise PreprocessError("invalid_image", "empty image data")
+
+    try:
+        with Image.open(io.BytesIO(data)) as opened:
+            fmt = (opened.format or "").upper()
+            if fmt not in SUPPORTED_FORMATS:
+                raise PreprocessError(
+                    "unsupported_format",
+                    f"unsupported image format: {fmt or 'unknown'}",
+                )
+
+            width, height = opened.size
+            if width <= 0 or height <= 0:
+                raise PreprocessError("invalid_image", "image has no usable dimensions")
+            if width * height > MAX_IMAGE_PIXELS:
+                raise _too_large(width, height)
+
+            # Force decoding while the context manager can still clean up.
+            opened.load()
+            img = ImageOps.exif_transpose(opened)
+            if img is None:  # pragma: no cover - Pillow always returns an image
+                img = opened
+
+            # The preview mirrors what the browser shows: the EXIF-transposed
+            # orientation, at full resolution, with alpha kept rather than
+            # flattened onto white (the model canvas still flattens later).
+            width, height = img.size
+            if width * height > MAX_IMAGE_PIXELS:
+                raise _too_large(width, height)
+            alpha = _has_transparency(img)
+            preview = img.convert("RGBA" if alpha else "RGB")
+    except PreprocessError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - convert failures to a protocol code
+        raise _decode_failure(exc) from exc
+
+    # thumbnail() only shrinks: a source already within the bound is returned
+    # at its own size, and the aspect ratio is always preserved.
+    preview.thumbnail((PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE), Image.Resampling.LANCZOS)
+    buffer = io.BytesIO()
+    preview.save(buffer, format="PNG")
+    return PreviewImage(
+        png=buffer.getvalue(),
+        width=width,
+        height=height,
+        alpha=alpha,
+    )

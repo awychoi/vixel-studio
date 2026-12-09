@@ -5,21 +5,54 @@
  */
 
 import {
+  ALPHA_NOTE,
   applyConversionEvent,
+  canvasFooterText,
+  clampTokenBudget,
+  cleanupView,
   coalesceGrows,
   conversionErrorCopy,
+  conversionPanelView,
   conversionPhaseIndex,
   conversionPhaseLabel,
   conversionStepState,
+  deleteTraceCopy,
+  downloadNotice,
+  drawerA11yState,
   fmt,
+  formatRelativeTime,
   generationGate,
   initialConversionState,
+  inspectorBackendText,
+  inspectorBackendTitle,
+  isTruncatedDone,
+  libraryBadge,
+  libraryDeleteLabel,
+  libraryModelName,
+  libraryOpenLabel,
+  loadedSourceLabel,
   modelChipFromHealth,
   modelConvertFailureCopy,
   modelName,
   modelSelectFailureCopy,
+  nextLibraryCount,
+  normalizePreviewPayload,
   parseSse,
+  previewEndpointUnavailable,
+  previewFailureCopy,
+  previewMetaText,
   renderModelList,
+  resolveTokenBudget,
+  statusView,
+  streamPhaseHint,
+  terminalAnnouncement,
+  tokenSelection,
+  traceAvailability,
+  TRUNCATION_NOTE,
+  TRUNCATION_WARNING,
+  TOKEN_MAX,
+  TOKEN_MIN,
+  VALIDITY_HELP,
 } from './lib.js';
 import { createLiveSvg } from './live.js';
 
@@ -30,6 +63,10 @@ const OPS_PER_FRAME = 400;
 const HEALTH_MS = 3000;
 const MODELS_POLL_MS = 4000;
 const MAX_UPLOAD_BYTES = 30 * 1024 * 1024;
+const PREVIEW_TIMEOUT_MS = 20000;
+const CANCEL_SETTLE_MS = 250;
+const CANCEL_SETTLE_TIMEOUT_MS = 12000;
+const TOKEN_STORAGE_KEY = 'vixel.maxTokens';
 const PHASE_ORDER = ['encoding', 'prefill', 'streaming', 'validating'];
 const PHASE_LABELS = {
   encoding: 'Encoding',
@@ -73,9 +110,13 @@ const dom = {
   fileMeta: byId('fileMeta'),
   clearFile: byId('clearFile'),
   imageNote: byId('imageNote'),
+  previewError: byId('previewError'),
+  alphaNote: byId('alphaNote'),
+  sourceContext: byId('sourceContext'),
   tempRange: byId('tempRange'),
   tempOut: byId('tempOut'),
   maxTokens: byId('maxTokens'),
+  customTokens: byId('customTokens'),
   seed: byId('seed'),
   traceBtn: byId('traceBtn'),
   traceLabel: byId('traceLabel'),
@@ -117,11 +158,15 @@ const dom = {
   underlayImg: byId('underlayImg'),
   liveSvg: byId('liveSvg'),
   emptyState: byId('emptyState'),
+  emptyChooseBtn: byId('emptyChooseBtn'),
   emptyDemoBtn: byId('emptyDemoBtn'),
   tracingTag: byId('tracingTag'),
+  tracingText: byId('tracingText'),
   progressBar: byId('progressBar'),
   canvasDot: byId('canvasDot'),
   canvasMeta: byId('canvasMeta'),
+  truncationBadge: byId('truncationBadge'),
+  validityHelp: byId('validityHelp'),
   downloadSvgBtn: byId('downloadSvgBtn'),
   downloadPngBtn: byId('downloadPngBtn'),
   copyBtn: byId('copyBtn'),
@@ -138,6 +183,7 @@ const dom = {
   statNodes: byId('statNodes'),
   statBackend: byId('statBackend'),
   statBytes: byId('statBytes'),
+  truncationNote: byId('truncationNote'),
   jobIdLabel: byId('jobIdLabel'),
   timeline: byId('timeline'),
   timelineMeta: byId('timelineMeta'),
@@ -180,7 +226,23 @@ const state = {
   health: null,
   online: false,
   externalBusy: false,
-  image: null, // { file, url, width, height }
+  image: null, // { file, url, width, height, decoded }
+  preview: {
+    status: 'idle', // idle | loading | ready | error
+    url: '',
+    width: 0,
+    height: 0,
+    alpha: false,
+    fallback: false,
+    fallbackPending: false,
+    error: '',
+    token: 0,
+    controller: null,
+  },
+  loadedSource: null, // { url, width, height, name } from /api/library/{id}/source
+  loadedTraceId: '',
+  loadedSourceSeq: 0,
+  loadedSourceController: null,
   demoPreview: null, // { url, width, height, name }
   demoSourceUrl: '',
   demoSourcePromise: null,
@@ -198,6 +260,12 @@ const state = {
   jobId: '',
   jobShort: '',
   backend: '',
+  model: null,
+  truncated: false,
+  cancelPending: false,
+  cancelSettleTimer: null,
+  cancelSettleStarted: 0,
+  pendingTraceFocus: false,
   startedAt: 0,
   phaseStartedAt: 0,
   activePhase: '',
@@ -221,6 +289,7 @@ const state = {
   codeTruncated: false,
   finalSvg: '',
   libraryId: '',
+  libraryCount: 0,
   warnings: [],
   stats: { tokens: 0, tps: 0, bytes: 0, ttft: null, elements: 0 },
   library: [],
@@ -246,9 +315,11 @@ const state = {
     ticker: null,
     startedAt: 0,
     cancelRequested: false,
+    settledUntilClear: false,
     logChars: 0,
     pollTimer: null,
     externalSeenId: '',
+    refreshTimer: null,
   },
 };
 
@@ -317,10 +388,26 @@ function modelsBusy() {
   );
 }
 
-function backendLabelFromName(name) {
-  const value = String(name || '').toLowerCase();
-  if (!value || value.includes('fake') || value.includes('demo')) return 'DEMO ENGINE';
-  return 'MLX · 8-BIT';
+function currentModel() {
+  return state.model || (state.health && state.health.model) || null;
+}
+
+function currentBackendName() {
+  if (state.demo) return 'demo';
+  return state.backend || (state.health && state.health.backend) || '';
+}
+
+/** Inspector footer: the checkpoint that produced this trace, not a fixed bit label. */
+function renderBackendStat() {
+  if (!dom.statBackend) return;
+  const backend = currentBackendName();
+  const model = currentModel();
+  dom.statBackend.textContent = inspectorBackendText({
+    backend,
+    model,
+    real: !state.demo,
+  });
+  dom.statBackend.title = inspectorBackendTitle({ backend, model });
 }
 
 function syncEmptyState() {
@@ -345,30 +432,70 @@ function syncCanvasDot() {
   delete dom.canvasDot.dataset.state;
 }
 
-function viewBoxSize() {
-  const vb = String(state.viewBox || '').trim().split(/[\s,]+/).map(Number);
-  if (vb.length === 4 && vb.every(Number.isFinite) && vb[2] > 0 && vb[3] > 0) {
-    return `${fmt.number(vb[2])} × ${fmt.number(vb[3])}`;
+function sourceCanvasState() {
+  if (state.image) {
+    if (state.preview.status === 'loading') return 'loading';
+    if (state.preview.status === 'error') return 'error';
+    if (state.preview.status === 'ready') return 'ready';
   }
-  return '2048 × 2048';
+  if (state.loadedSource) return 'loaded';
+  return 'none';
+}
+
+const DRAWABLE_SELECTOR =
+  'path, rect, circle, ellipse, line, polyline, polygon, text, image, use';
+const NON_DRAWABLE_SELECTOR =
+  'defs, clipPath, mask, pattern, symbol, marker, linearGradient, radialGradient';
+
+function countDrawableNodes(root) {
+  if (!root || typeof root.querySelectorAll !== 'function') return 0;
+  let count = 0;
+  try {
+    for (const node of root.querySelectorAll(DRAWABLE_SELECTOR)) {
+      if (!node.closest(NON_DRAWABLE_SELECTOR)) count += 1;
+    }
+  } catch {
+    return 0;
+  }
+  return count;
+}
+
+function syncStreamHint() {
+  if (!dom.tracingText) return;
+  // "elements" includes <defs> building blocks; the hint is about pixels.
+  const drawable = state.running ? countDrawableNodes(dom.liveSvg) : state.stats.elements;
+  const hint = streamPhaseHint({
+    running: state.running,
+    phase: state.activePhase,
+    tokens: state.stats.tokens,
+    elements: drawable,
+  });
+  dom.tracingText.textContent = hint || 'tracing';
+}
+
+function syncTruncationSurface() {
+  if (dom.truncationBadge) dom.truncationBadge.hidden = !state.truncated;
+  if (dom.truncationNote) {
+    dom.truncationNote.hidden = !state.truncated;
+    dom.truncationNote.textContent = TRUNCATION_NOTE;
+  }
 }
 
 function updateCanvasMeta() {
-  let text;
-  if (state.running) {
-    text = `${viewBoxSize()} canvas · tracing`;
-  } else if (state.finalSvg) {
-    const validity = state.invalid ? 'invalid SVG' : 'valid SVG';
-    text = `${viewBoxSize()} · ${fmt.number(state.stats.elements)} elements · ${validity}`;
-  } else if (state.stats.elements > 0) {
-    text = `${viewBoxSize()} · ${fmt.number(state.stats.elements)} elements · draft`;
-  } else if (state.image) {
-    text = `${viewBoxSize()} canvas · ready to trace`;
-  } else {
-    text = '2048² canvas · awaiting input';
-  }
-  dom.canvasMeta.textContent = text;
+  dom.canvasMeta.textContent = canvasFooterText({
+    running: state.running,
+    finalSvg: Boolean(state.finalSvg),
+    elements: state.stats.elements,
+    invalid: state.invalid,
+    hasSource: Boolean(state.image || state.demoPreview || state.loadedSource || state.underlayWanted),
+    viewBox: state.viewBox,
+    sourceState: sourceCanvasState(),
+  });
+  dom.canvasMeta.title = state.finalSvg ? VALIDITY_HELP : '';
+  if (dom.validityHelp) dom.validityHelp.textContent = VALIDITY_HELP;
   syncCanvasDot();
+  syncStreamHint();
+  syncTruncationSurface();
 }
 
 function setPhase(label) {
@@ -376,18 +503,29 @@ function setPhase(label) {
 }
 
 function announce(message) {
-  if (!dom.announcer) return;
-  dom.announcer.textContent = '';
-  window.setTimeout(() => {
-    dom.announcer.textContent = message;
-  }, 30);
+  const text = String(message || '');
+  if (!dom.announcer || !text) return;
+  if (dom.announcer.textContent === text) {
+    // Force a fresh mutation when the same message repeats (e.g. two cancels).
+    dom.announcer.textContent = '';
+    window.setTimeout(() => {
+      dom.announcer.textContent = text;
+    }, 30);
+    return;
+  }
+  dom.announcer.textContent = text;
 }
 
-function toast(kind, message, title = '') {
+function toast(kind, message, title = '', options = {}) {
   if (!message) return;
   const el = document.createElement('div');
   el.className = 'toast';
   el.dataset.kind = kind;
+  if (options.silent) {
+    // Terminal trace copy is duplicated by #announcer. Keep the visual toast
+    // but remove it (and its dismiss control) from the accessibility tree.
+    el.setAttribute('aria-hidden', 'true');
+  }
 
   const kicker = document.createElement('span');
   kicker.className = 'toast-kicker';
@@ -402,6 +540,7 @@ function toast(kind, message, title = '') {
   close.type = 'button';
   close.className = 'toast-close';
   close.setAttribute('aria-label', 'Dismiss notification');
+  if (options.silent) close.tabIndex = -1;
   close.textContent = '×';
 
   let removed = false;
@@ -423,31 +562,26 @@ function toast(kind, message, title = '') {
 /* ------------------------------------------------------------------ */
 
 function renderStatus() {
-  let kind = 'idle';
-  let label = 'Idle';
-  let title = 'Studio idle';
+  const view = statusView({
+    online: state.online,
+    running: state.running,
+    demo: state.demo,
+    cancelPending: state.cancelPending,
+    externalBusy: state.externalBusy,
+    errorActive: state.errorActive,
+    complete: Boolean(state.completeUntil && performance.now() < state.completeUntil),
+  });
 
-  if (!state.online) {
-    kind = 'error';
-    label = 'Error';
-    title = 'Studio server unreachable — the page is open, but /api is not answering';
-  } else if (state.running) {
-    kind = state.demo ? 'demo' : 'live';
-    label = state.demo ? 'Demo' : 'Live';
-    title = state.demo ? 'Demo trace running' : 'Trace running';
-  } else if (state.errorActive) {
-    kind = 'error';
-    label = 'Error';
-    title = 'Last trace stopped with an error';
-  } else if (state.completeUntil && performance.now() < state.completeUntil) {
-    kind = 'complete';
-    label = 'Complete';
-    title = 'Trace complete';
+  dom.statusPill.dataset.state = view.kind;
+  if (dom.statusText.textContent !== view.label) dom.statusText.textContent = view.label;
+  dom.statusPill.title = view.title;
+  dom.statusPill.setAttribute('aria-busy', String(Boolean(view.busy)));
+  if (dom.stage) {
+    dom.stage.setAttribute(
+      'aria-busy',
+      String(Boolean(state.running || state.externalBusy || state.cancelPending)),
+    );
   }
-
-  dom.statusPill.dataset.state = kind;
-  if (dom.statusText.textContent !== label) dom.statusText.textContent = label;
-  dom.statusPill.title = title;
 }
 
 function clearCompleteFlash() {
@@ -540,11 +674,28 @@ function renderHealthNotice(real) {
 }
 
 function applyHealth(health) {
+  const wasExternalBusy = state.externalBusy;
   state.health = health;
   state.online = Boolean(health);
   state.externalBusy = Boolean(health && health.busy) && !state.running;
   const real = isRealHealth(health);
   state.modelReady = healthModelReady(health);
+
+  // The 409 / cancel windows rely on health to know when the server slot is
+  // actually free, not merely when the local stream closed.
+  if (health && !health.busy && state.cancelPending) {
+    finishCancelSettlement();
+  }
+  if (state.externalBusy && !wasExternalBusy && !state.running) {
+    setPhase('Busy');
+    dom.timelineMeta.textContent = 'busy';
+  } else if (!state.externalBusy && wasExternalBusy && !state.running) {
+    const idlePhase = state.libraryId ? 'Library' : 'Idle';
+    if (dom.phaseLabel.textContent === 'Busy') setPhase(idlePhase);
+    if (dom.timelineMeta.textContent === 'busy') {
+      dom.timelineMeta.textContent = state.libraryId ? 'library' : 'idle';
+    }
+  }
 
   if (!health) {
     dom.backendChip.dataset.state = 'offline';
@@ -599,6 +750,7 @@ function applyHealth(health) {
     }
   }
 
+  renderBackendStat();
   renderStatus();
   updateControls();
 
@@ -648,15 +800,26 @@ function maybeAutostartDemo() {
 /* Buttons / controls state                                            */
 /* ------------------------------------------------------------------ */
 
-function canTrace() {
+function previewReady() {
   return Boolean(
-    state.online &&
-      state.image &&
-      state.modelReady &&
-      !state.running &&
-      !state.externalBusy &&
-      !currentGate().blocked,
+    state.image &&
+      state.preview.status === 'ready' &&
+      state.preview.width > 0 &&
+      state.preview.height > 0,
   );
+}
+
+function canTrace() {
+  return traceAvailability({
+    online: state.online,
+    hasImage: Boolean(state.image),
+    previewReady: previewReady(),
+    modelReady: state.modelReady,
+    running: state.running,
+    externalBusy: state.externalBusy,
+    gateBlocked: currentGate().blocked,
+    cancelPending: state.cancelPending,
+  });
 }
 
 function updateControls() {
@@ -668,6 +831,7 @@ function updateControls() {
 
   dom.tempRange.disabled = running;
   dom.maxTokens.disabled = running;
+  if (dom.customTokens) dom.customTokens.disabled = running;
   dom.seed.disabled = running;
   dom.dropzone.disabled = running;
   dom.fileInput.disabled = running;
@@ -686,7 +850,11 @@ function updateControls() {
   dom.emptyGateNotice.textContent = gateShown ? gate.reason : '';
 
   dom.traceBtn.disabled = running || !canTrace() || gate.blocked;
-  dom.traceLabel.textContent = running ? 'Tracing…' : 'Trace image';
+  dom.traceLabel.textContent = running
+    ? 'Tracing…'
+    : hasImage && !previewReady() && state.preview.status === 'loading'
+      ? 'Preparing preview…'
+      : 'Trace image';
 
   dom.downloadSvgBtn.disabled = !hasSvg;
   dom.downloadPngBtn.disabled = !hasSvg;
@@ -696,16 +864,69 @@ function updateControls() {
 
   let reason = 'Start trace (⌘↵)';
   if (running) reason = 'A trace is in progress';
+  else if (state.cancelPending) reason = 'Waiting for the previous trace to finish cancelling';
   else if (!state.online) reason = 'Start the studio server to trace';
   else if (gate.blocked) reason = gate.reason;
   else if (!hasImage) reason = 'Choose an image first';
+  else if (state.preview.status === 'loading') reason = 'Preparing the image preview';
+  else if (state.preview.status === 'error') reason = 'Fix the image preview error before tracing';
   else if (!isRealHealth(state.health)) reason = 'Demo engine — use the Demo button, or start the MLX model';
   else if (!state.modelReady) reason = 'The MLX model is not ready yet';
   else if (state.externalBusy) reason = 'Another trace is running';
   dom.traceBtn.title = reason;
   dom.dropzone.title = running ? 'A trace is in progress' : 'Choose an image to trace';
 
+  syncTokenControl();
   syncModelsControls();
+}
+
+/**
+ * U21 focus lifecycle. Start: focus Cancel (opening the setup drawer on
+ * mobile when that is the only place Cancel can live). Terminal: return to
+ * Trace only when the user's focus was on body or Cancel — never steal it
+ * from a control they moved to.
+ */
+function focusCancelOnStart() {
+  if (!dom.cancelBtn || dom.cancelBtn.hidden) return;
+  if (dom.cancelBtn.closest('[inert]') && isRailDrawer()) {
+    setRailOpen(true, { focus: false });
+  }
+  if (!dom.cancelBtn.closest('[inert]')) {
+    dom.cancelBtn.focus({ preventScroll: false });
+  }
+}
+
+function focusWasOnTraceOrBody() {
+  const active = document.activeElement;
+  return (
+    !active ||
+    active === document.body ||
+    active === document.documentElement ||
+    active === dom.cancelBtn ||
+    dom.cancelBtn.contains(active)
+  );
+}
+
+function focusTraceAfterTerminal() {
+  if (!state.pendingTraceFocus) return;
+  if (state.cancelPending) return; // Cancel stays disabled until /api/health frees the slot.
+  state.pendingTraceFocus = false;
+  if (dom.traceBtn.disabled) {
+    // A demo trace has no source image, so "Trace image" cannot be enabled.
+    // Keep focus on the visible action that can start another run instead of
+    // dropping it to <body>.
+    const fallback = !dom.emptyState.hidden ? dom.emptyDemoBtn : dom.demoBtn;
+    if (fallback && !fallback.disabled && !fallback.closest('[inert]')) {
+      fallback.focus({ preventScroll: false });
+    }
+    return;
+  }
+  if (dom.traceBtn.closest('[inert]') && isRailDrawer()) {
+    setRailOpen(true, { focus: false });
+  }
+  if (!dom.traceBtn.closest('[inert]')) {
+    dom.traceBtn.focus({ preventScroll: false });
+  }
 }
 
 function setTemperatureFill() {
@@ -715,9 +936,63 @@ function setTemperatureFill() {
   dom.tempOut.textContent = (Number.isFinite(value) ? value : 0).toFixed(2);
 }
 
+function syncTokenControl() {
+  if (!dom.maxTokens || !dom.customTokens) return;
+  const custom = dom.maxTokens.value === 'custom';
+  dom.customTokens.hidden = !custom;
+  dom.customTokens.disabled = state.running;
+}
+
+function applyTokenBudget(value) {
+  if (!dom.maxTokens || !dom.customTokens) return;
+  const selection = tokenSelection(value);
+  if (selection.mode === 'custom') {
+    dom.maxTokens.value = 'custom';
+    dom.customTokens.value = String(selection.value);
+  } else {
+    dom.maxTokens.value = String(selection.value);
+    dom.customTokens.value = '';
+  }
+  syncTokenControl();
+}
+
+function restoreTokenBudget() {
+  let stored = '';
+  try {
+    stored = window.localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+  } catch {
+    stored = '';
+  }
+  if (stored) applyTokenBudget(stored);
+  else applyTokenBudget(dom.maxTokens.value || 20000);
+}
+
+function persistTokenBudget(value) {
+  try {
+    window.localStorage.setItem(TOKEN_STORAGE_KEY, String(value));
+  } catch {
+    /* private mode / disabled storage */
+  }
+}
+
+function tokenBudgetFromControls() {
+  const resolved = resolveTokenBudget(dom.maxTokens.value, dom.customTokens.value);
+  if (resolved === null) {
+    toast(
+      'warn',
+      `Max tokens must be a whole number between ${fmt.number(TOKEN_MIN)} and ${fmt.number(TOKEN_MAX)}.`,
+    );
+    if (dom.maxTokens.value === 'custom') dom.customTokens.focus();
+    else dom.maxTokens.focus();
+    return null;
+  }
+  persistTokenBudget(resolved);
+  applyTokenBudget(resolved);
+  return resolved;
+}
+
 function readParams() {
   const temperature = Number(dom.tempRange.value);
-  const maxTokens = Number(dom.maxTokens.value);
   const rawSeed = dom.seed.value.trim();
 
   if (!Number.isFinite(temperature) || temperature < 0 || temperature > 1) {
@@ -725,11 +1000,8 @@ function readParams() {
     dom.tempRange.focus();
     return null;
   }
-  if (!Number.isFinite(maxTokens) || maxTokens <= 0) {
-    toast('warn', 'Choose a valid max-token budget.');
-    dom.maxTokens.focus();
-    return null;
-  }
+  const maxTokens = tokenBudgetFromControls();
+  if (maxTokens === null) return null;
   let seed = null;
   if (rawSeed) {
     if (!/^\d+$/.test(rawSeed) || !Number.isSafeInteger(Number(rawSeed))) {
@@ -746,12 +1018,264 @@ function readParams() {
 /* File input                                                          */
 /* ------------------------------------------------------------------ */
 
+function stopPreviewRequest() {
+  const controller = state.preview.controller;
+  state.preview.controller = null;
+  if (controller) {
+    try {
+      controller.abort();
+    } catch {
+      /* already settled */
+    }
+  }
+}
+
+function hidePreviewError() {
+  if (!dom.previewError) return;
+  dom.previewError.hidden = true;
+  dom.previewError.textContent = '';
+}
+
+function showPreviewError(message) {
+  if (!dom.previewError) return;
+  dom.previewError.textContent = String(message || '');
+  dom.previewError.hidden = false;
+}
+
+/**
+ * Make sure a persistent preview error is exposed before its text is set:
+ * on mobile the error lives in the closed setup drawer, so open that drawer
+ * first (without stealing focus) and only then update the live alert.
+ */
+function revealPreviewError(message) {
+  if (isRailDrawer() && !document.body.classList.contains('rail-open')) {
+    setRailOpen(true, { focus: false });
+  }
+  showPreviewError(message);
+}
+
+/**
+ * Rejection before a preview can even be requested (.txt, oversize).
+ * The inline role=alert message is persistent; bring the rail into view on
+ * mobile and focus its dropzone so the error is announced and reachable.
+ */
+function rejectSelectedFile(message) {
+  revealPreviewError(message);
+  window.requestAnimationFrame(() => {
+    if (dom.dropzone && !dom.dropzone.disabled) {
+      dom.dropzone.focus({ preventScroll: false });
+    }
+  });
+}
+
+function releaseLoadedSource() {
+  state.loadedSourceSeq += 1;
+  if (state.loadedSourceController) {
+    try {
+      state.loadedSourceController.abort();
+    } catch {
+      /* already settled */
+    }
+    state.loadedSourceController = null;
+  }
+  if (state.loadedSource && state.loadedSource.url) {
+    URL.revokeObjectURL(state.loadedSource.url);
+  }
+  state.loadedSource = null;
+}
+
+function clearLoadedTraceView() {
+  state.loadedTraceId = '';
+  releaseLoadedSource();
+  if (dom.sourceContext) dom.sourceContext.hidden = true;
+}
+
 function releaseImage() {
-  if (state.image && state.image.url) {
-    if (state.underlayUrl === state.image.url) clearUnderlay();
-    URL.revokeObjectURL(state.image.url);
+  stopPreviewRequest();
+  state.preview = {
+    status: 'idle',
+    url: '',
+    width: 0,
+    height: 0,
+    alpha: false,
+    fallback: false,
+    fallbackPending: false,
+    error: '',
+    token: state.preview.token + 1,
+    controller: null,
+  };
+  hidePreviewError();
+  if (state.image) {
+    clearUnderlay();
+    if (state.image.url) URL.revokeObjectURL(state.image.url);
   }
   state.image = null;
+}
+
+function isCurrentPreview(token) {
+  return Boolean(state.image && state.preview.token === token);
+}
+
+function failPreview(token, message) {
+  if (!isCurrentPreview(token)) return;
+  state.preview = {
+    ...state.preview,
+    status: 'error',
+    url: '',
+    width: 0,
+    height: 0,
+    alpha: false,
+    fallback: false,
+    fallbackPending: false,
+    error: String(message || 'The preview could not be prepared.'),
+    controller: null,
+  };
+  revealPreviewError(state.preview.error);
+  updateFileUI();
+  updateCanvasMeta();
+  updateControls();
+}
+
+function completeBrowserFallback() {
+  if (!state.image || !state.image.decoded) return false;
+  if (!(state.image.width > 0 && state.image.height > 0)) return false;
+  state.preview = {
+    ...state.preview,
+    status: 'ready',
+    url: state.image.url,
+    width: state.image.width,
+    height: state.image.height,
+    alpha: false,
+    fallback: true,
+    fallbackPending: false,
+    error: '',
+    controller: null,
+  };
+  hidePreviewError();
+  updateFileUI();
+  updateCanvasMeta();
+  updateControls();
+  return true;
+}
+
+function requestBrowserFallback(token) {
+  if (!isCurrentPreview(token)) return;
+  state.preview = {
+    ...state.preview,
+    fallbackPending: true,
+    controller: null,
+  };
+  if (!state.image.decoded) {
+    // The <img> load handler completes this fallback; the error handler fails
+    // it for formats the browser genuinely cannot read (HEIC/AVIF on old servers).
+    updateFileUI();
+    return;
+  }
+  completeBrowserFallback();
+}
+
+async function requestPreview(file, token) {
+  const controller = new AbortController();
+  state.preview.controller = controller;
+  let timedOut = false;
+  const timeout = window.setTimeout(() => {
+    timedOut = true;
+    try {
+      controller.abort();
+    } catch {
+      /* already settled */
+    }
+  }, PREVIEW_TIMEOUT_MS);
+  const form = new FormData();
+  form.append('image', file, file.name || 'image');
+
+  try {
+    const res = await fetch('/api/preview', {
+      method: 'POST',
+      body: form,
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!isCurrentPreview(token)) return;
+
+    if (!res.ok) {
+      const payload = await res.json().catch(() => null);
+      if (!isCurrentPreview(token)) return;
+      if (previewEndpointUnavailable(res.status)) {
+        requestBrowserFallback(token);
+      } else {
+        failPreview(token, previewFailureCopy(res.status, payload));
+      }
+      return;
+    }
+
+    const payload = await res.json().catch(() => null);
+    if (!isCurrentPreview(token)) return;
+    const preview = normalizePreviewPayload(payload);
+    if (!preview) {
+      failPreview(token, 'The server returned an unusable preview. Try another image.');
+      return;
+    }
+    state.preview = {
+      ...state.preview,
+      status: 'ready',
+      url: preview.preview,
+      width: preview.width,
+      height: preview.height,
+      alpha: preview.alpha,
+      fallback: false,
+      fallbackPending: false,
+      error: '',
+      controller: null,
+    };
+    hidePreviewError();
+    if (state.image && state.underlayUrl === state.image.url) {
+      // The browser may not decode HEIC/AVIF; use the server thumbnail behind
+      // the live SVG instead of the broken object URL.
+      showUnderlay(preview.preview);
+    }
+    updateFileUI();
+    updateCanvasMeta();
+    updateControls();
+  } catch (error) {
+    if (!isCurrentPreview(token)) return;
+    if (timedOut) {
+      failPreview(token, 'Preparing the preview took too long. Try a smaller image.');
+    } else if (error && error.name === 'AbortError') {
+      // A newer selection or Clear superseded this request.
+    } else {
+      failPreview(
+        token,
+        'The preview could not be prepared. Check the studio server and try again.',
+      );
+    }
+  } finally {
+    window.clearTimeout(timeout);
+    if (state.preview.controller === controller) state.preview.controller = null;
+  }
+}
+
+function beginPreview(file) {
+  stopPreviewRequest();
+  const token = state.preview.token + 1;
+  state.preview = {
+    status: 'loading',
+    url: '',
+    width: 0,
+    height: 0,
+    alpha: false,
+    fallback: false,
+    fallbackPending: false,
+    error: '',
+    token,
+    controller: null,
+  };
+  hidePreviewError();
+  updateFileUI();
+  updateCanvasMeta();
+  updateControls();
+  requestPreview(file, token);
 }
 
 /* A faint copy of the source image behind the live SVG. During the defs
@@ -858,16 +1382,28 @@ async function prepareDemoVisuals() {
 function updateFileUI() {
   const fileSource = state.image;
   const demoSource = !fileSource && state.demoPreview ? state.demoPreview : null;
-  const source = fileSource || demoSource;
+  const loadedSource = !fileSource && !demoSource && state.loadedSource ? state.loadedSource : null;
+  const source = fileSource || demoSource || loadedSource;
   const has = Boolean(source);
   syncEmptyState();
 
   dom.dropzone.classList.toggle('has-file', has);
   dom.dropzone.classList.toggle('is-demo', Boolean(demoSource));
+  dom.dropzone.classList.toggle('is-library', Boolean(loadedSource));
   dzIdle.hidden = has;
   dzPreview.hidden = !has;
   dom.clearFile.hidden = !fileSource;
   dom.imageNote.hidden = has;
+
+  const showAlpha = Boolean(
+    fileSource && state.preview.status === 'ready' && state.preview.alpha,
+  );
+  dom.alphaNote.hidden = !showAlpha;
+  dom.alphaNote.textContent = ALPHA_NOTE;
+
+  const showContext = Boolean(state.loadedTraceId) && !fileSource && !demoSource;
+  dom.sourceContext.hidden = !showContext;
+  if (showContext) dom.sourceContext.textContent = loadedSourceLabel(Boolean(loadedSource));
 
   if (!has) {
     dom.previewImg.removeAttribute('src');
@@ -877,11 +1413,19 @@ function updateFileUI() {
     return;
   }
 
-  if (dom.previewImg.getAttribute('src') !== source.url) {
-    dom.previewImg.src = source.url;
+  let src = source.url || '';
+  let fallback = false;
+  if (fileSource && state.preview.status === 'ready' && state.preview.url) {
+    src = state.preview.url;
+    fallback = state.preview.fallback;
+  }
+  if (dom.previewImg.getAttribute('src') !== src) {
+    dom.previewImg.src = src;
     dom.previewImg.alt = demoSource
       ? 'Demo source image'
-      : `Preview of ${fileSource.file.name || 'the selected image'}`;
+      : loadedSource
+        ? 'Source image from the loaded trace'
+        : `Preview of ${fileSource.file.name || 'the selected image'}`;
   }
 
   if (demoSource) {
@@ -899,16 +1443,33 @@ function updateFileUI() {
     return;
   }
 
+  if (loadedSource) {
+    dom.dropzone.setAttribute(
+      'aria-label',
+      'Source image from the loaded trace. Click to choose a different image.',
+    );
+    dom.fileName.textContent = loadedSource.name || 'trace input';
+    const dims =
+      loadedSource.width > 0 && loadedSource.height > 0
+        ? `${fmt.number(loadedSource.width)} × ${fmt.number(loadedSource.height)}`
+        : 'image';
+    dom.fileMeta.textContent = `${dims} · loaded trace source`;
+    dzReplace.textContent = 'loaded trace input';
+    return;
+  }
+
   dom.dropzone.setAttribute(
     'aria-label',
     `Selected image ${fileSource.file.name || 'image'}. Click to replace.`,
   );
   dom.fileName.textContent = fileSource.file.name || 'image';
-  const size = fmt.bytes(fileSource.file.size);
-  dom.fileMeta.textContent =
-    fileSource.width && fileSource.height
-      ? `${fmt.number(fileSource.width)} × ${fmt.number(fileSource.height)} · ${size}`
-      : `${size} · reading dimensions…`;
+  dom.fileMeta.textContent = previewMetaText({
+    status: state.preview.status,
+    width: state.preview.width || fileSource.width,
+    height: state.preview.height || fileSource.height,
+    bytes: fileSource.file.size,
+    fallback,
+  });
   dzReplace.textContent = 'Click to replace';
 }
 
@@ -925,6 +1486,10 @@ function clearOutput() {
   state.libraryId = '';
   state.invalid = false;
   state.validated = false;
+  state.truncated = false;
+  state.model = null;
+  state.demo = false;
+  state.backend = '';
   state.viewBox = '';
   state.warnings = [];
   state.activePhase = '';
@@ -949,7 +1514,7 @@ function clearOutput() {
   dom.elapsedLabel.textContent = '0:00.0';
   dom.jobIdLabel.textContent = 'no job yet';
   setProgress(0);
-  dom.statBackend.textContent = 'backend · —';
+  renderBackendStat();
   updateCanvasMeta();
   updateControls();
 }
@@ -964,22 +1529,29 @@ function selectFile(file) {
   const name = String(file.name || '');
   const imageByName = /\.(png|jpe?g|webp|gif|bmp|tiff?|heic|heif|avif)$/i.test(name);
   if (!type.startsWith('image/') && !imageByName) {
-    toast('error', 'That file is not an image. Choose PNG, JPG, HEIC, WebP, GIF, BMP, TIFF, or AVIF.');
+    rejectSelectedFile(
+      'That file is not an image. Choose PNG, JPG, HEIC, WebP, GIF, BMP, TIFF, or AVIF.',
+    );
     return;
   }
   if (file.size > MAX_UPLOAD_BYTES) {
-    toast('error', `That image is ${fmt.bytes(file.size)}. The upload limit is ${fmt.bytes(MAX_UPLOAD_BYTES)}.`);
+    rejectSelectedFile(
+      `That image is ${fmt.bytes(file.size)}. The upload limit is ${fmt.bytes(MAX_UPLOAD_BYTES)}.`,
+    );
     return;
   }
 
   releaseImage();
+  clearLoadedTraceView();
   state.demoPreview = null;
   const url = URL.createObjectURL(file);
-  state.image = { file, url, width: 0, height: 0 };
+  state.image = { file, url, width: 0, height: 0, decoded: false };
   state.errorActive = false;
   clearOutput();
+  beginPreview(file);
   updateFileUI();
   showUnderlay(url);
+  updateCanvasMeta();
   renderStatus();
   updateControls();
 }
@@ -990,10 +1562,11 @@ function clearSelectedFile() {
     return;
   }
   releaseImage();
+  clearLoadedTraceView();
   state.demoPreview = null;
   dom.fileInput.value = '';
-  updateFileUI();
   clearOutput();
+  updateFileUI();
   state.errorActive = false;
   renderStatus();
   updateControls();
@@ -1347,6 +1920,8 @@ function resetOutputForRun() {
   state.viewBox = '';
   state.invalid = false;
   state.validated = false;
+  state.truncated = false;
+  state.model = null;
   state.finalSvg = '';
   state.libraryId = '';
   state.warnings = [];
@@ -1381,7 +1956,7 @@ function resetOutputForRun() {
   setPhase('Queued');
   dom.elapsedLabel.textContent = '0:00.0';
   dom.jobIdLabel.textContent = 'starting…';
-  dom.statBackend.textContent = state.demo ? 'DEMO ENGINE' : 'LOCAL ENGINE';
+  renderBackendStat();
   setProgress(0.012);
   updateCanvasMeta();
   syncEmptyState();
@@ -1416,25 +1991,44 @@ function handleJobHttpFailure(res) {
     .catch(() => null)
     .then((payload) => {
       let message;
+      const convertingBusy = Boolean(isBusy && payload && payload.code === 'converting');
       if (isBusy) {
-        message =
-          payload && payload.code === 'converting'
-            ? 'Converting a model — tracing resumes after'
-            : 'Another trace is running.';
+        message = convertingBusy
+          ? 'Converting a model — tracing resumes after'
+          : 'Another trace is running.';
       } else if (status === 503) {
         message = 'The MLX model is not loaded. Run `uv run vixel fetch-model`, then restart.';
       } else {
         message = (payload && payload.message) || fallback;
       }
+      if (isBusy && !convertingBusy) {
+        // Another tab owns the slot: keep the pill/aria-busy consistent with
+        // the disabled Trace button until /api/health reports busy=false.
+        state.externalBusy = true;
+        showNotice(['Another trace is holding the studio. The controls unlock when it finishes.']);
+      } else if (convertingBusy) {
+        refreshModels({ silent: true });
+      }
       dom.timelineMeta.textContent = isBusy ? 'busy' : 'failed';
       setPhase(isBusy ? 'Busy' : 'Error');
-      toast(isBusy ? 'warn' : 'error', String(message), isBusy ? 'Studio busy' : 'Could not start');
+      toast(
+        isBusy ? 'warn' : 'error',
+        String(message),
+        isBusy ? 'Studio busy' : 'Could not start',
+        { silent: true },
+      );
       announce(String(message));
+      renderStatus();
+      updateControls();
     });
 }
 
 async function startJob({ demo = false } = {}) {
   if (state.running) return;
+  if (state.cancelPending) {
+    toast('warn', 'Waiting for the previous trace to finish cancelling. Try again in a moment.');
+    return;
+  }
   const gate = currentGate();
   if (gate.blocked) {
     toast('warn', gate.reason);
@@ -1453,6 +2047,10 @@ async function startJob({ demo = false } = {}) {
     toast('warn', 'Choose an image first, or run the demo.');
     return;
   }
+  if (!demo && !previewReady()) {
+    toast('warn', 'Wait for the image preview to finish before tracing.');
+    return;
+  }
   if (!demo && !state.modelReady) {
     toast('warn', 'The MLX model is not ready. Use the demo, or fetch the model first.');
     return;
@@ -1461,6 +2059,7 @@ async function startJob({ demo = false } = {}) {
   const params = readParams();
   if (!params) return;
 
+  if (demo) clearLoadedTraceView();
   clearCompleteFlash();
   state.running = true;
   state.demo = demo;
@@ -1469,6 +2068,7 @@ async function startJob({ demo = false } = {}) {
   state.cancelNotified = false;
   state.terminal = false;
   state.terminalType = '';
+  state.pendingTraceFocus = false;
   state.outputResetForRun = false;
   state.pendingOps.length = 0;
   state.frameScheduled = false;
@@ -1491,6 +2091,7 @@ async function startJob({ demo = false } = {}) {
   updateControls();
   renderStatus();
   announce(demo ? 'Starting demo trace.' : 'Starting trace.');
+  focusCancelOnStart();
 
   const controller = new AbortController();
   state.controller = controller;
@@ -1619,7 +2220,8 @@ function handleEvent(event) {
   switch (event.t) {
     case 'job': {
       if (event.backend) state.backend = String(event.backend);
-      dom.statBackend.textContent = backendLabelFromName(state.backend);
+      if (event.model && typeof event.model === 'object') state.model = event.model;
+      renderBackendStat();
       if (!state.jobId && event.job) {
         state.jobId = String(event.job);
         state.jobShort = state.jobId.slice(0, 8);
@@ -1668,7 +2270,6 @@ function handleEvent(event) {
       if (typeof event.text === 'string' && event.text) {
         markFirstToken();
         appendCode(event.text);
-        if (event.text.includes('<svg')) dom.statBackend.textContent = backendLabelFromName(state.backend);
       }
       break;
     }
@@ -1707,6 +2308,9 @@ function handleDone(event) {
   state.terminal = true;
   state.terminalType = 'done';
   state.errorActive = false;
+
+  if (event.model && typeof event.model === 'object') state.model = event.model;
+  state.truncated = isTruncatedDone(event);
 
   const stats = event.stats && typeof event.stats === 'object' ? event.stats : {};
   state.stats.tokens = num(stats.tokens, state.stats.tokens);
@@ -1751,8 +2355,16 @@ function handleDone(event) {
   if (Array.isArray(event.warnings)) {
     for (const warning of event.warnings) addWarning(warning, { toast: false });
   }
+  if (state.truncated && !state.warnings.includes(TRUNCATION_WARNING)) {
+    addWarning(TRUNCATION_WARNING, { toast: false });
+  }
   if (event.valid === false) {
     addWarning('The finished SVG is marked invalid. It is shown exactly as returned.', { toast: false });
+  }
+  if (state.preview.alpha) {
+    // The run note keeps the alpha disclosure attached to the result, even
+    // after the source panel scrolls out of view.
+    addWarning(ALPHA_NOTE, { toast: false });
   }
 
   // Any queued paint is superseded by the authoritative document.
@@ -1771,6 +2383,7 @@ function handleDone(event) {
   dom.paper.classList.remove('is-streaming');
   dom.tracingTag.hidden = true;
   setProgress(1);
+  renderBackendStat();
   updateStatsUI();
   updateCanvasMeta();
   syncEmptyState();
@@ -1778,17 +2391,51 @@ function handleDone(event) {
   updateControls();
 
   if (state.invalid) {
-    toast('warn', 'Trace finished, but the SVG failed validation. The returned document is on the canvas.');
-    announce('Trace finished with an invalid SVG.');
+    toast(
+      'warn',
+      'Trace finished, but the SVG failed validation. The returned document is on the canvas.',
+      '',
+      { silent: true },
+    );
+    announce(terminalAnnouncement({ type: 'done', invalid: true }));
+  } else if (state.truncated) {
+    toast(
+      'warn',
+      `Trace complete — ${fmt.duration(state.elapsed)} · ${fmt.number(state.stats.tokens)} tokens. Output ended early; the partial SVG is kept.`,
+      'Partial trace',
+      { silent: true },
+    );
+    announce(
+      terminalAnnouncement({
+        type: 'done',
+        truncated: true,
+        tokens: state.stats.tokens,
+        elapsed: state.elapsed,
+      }),
+    );
   } else {
     toast(
       'success',
       `Trace complete — ${fmt.duration(state.elapsed)} · ${fmt.number(state.stats.tokens)} tokens.`,
+      '',
+      { silent: true },
     );
-    announce('Trace complete.');
+    announce(
+      terminalAnnouncement({
+        type: 'done',
+        tokens: state.stats.tokens,
+        elapsed: state.elapsed,
+      }),
+    );
   }
 
-  if (state.libraryOpen) refreshLibrary({ silent: true });
+  // U11: the header count must move with the done frame. Increment
+  // optimistically, then reconcile from /api/library.
+  if (state.libraryId) {
+    state.libraryCount = nextLibraryCount(state.libraryCount, state.library, state.libraryId);
+    setLibraryCount(state.libraryCount);
+  }
+  refreshLibrary({ silent: true });
 }
 
 function handleErrorEvent(event) {
@@ -1805,8 +2452,13 @@ function handleErrorEvent(event) {
   dom.tracingTag.hidden = true;
   dom.stage.classList.remove('is-complete');
   addWarning(message, { toast: false });
-  toast('error', message, prettyErrorCode(event.code) ? `Error · ${prettyErrorCode(event.code)}` : 'Trace failed');
-  announce(`Trace failed: ${message}`);
+  toast(
+    'error',
+    message,
+    prettyErrorCode(event.code) ? `Error · ${prettyErrorCode(event.code)}` : 'Trace failed',
+    { silent: true },
+  );
+  announce(terminalAnnouncement({ type: 'error', reason: message }));
   updateCanvasMeta();
   syncEmptyState();
 }
@@ -1828,7 +2480,7 @@ function handleCancelled(event) {
   updateCanvasMeta();
   syncEmptyState();
   notifyCancelled();
-  announce('Trace cancelled. The last painted frame is kept.');
+  announce(terminalAnnouncement({ type: 'cancelled', hasFrame: Boolean(state.finalSvg || state.stats.elements) }));
 }
 
 function handleLocalCancel() {
@@ -1849,16 +2501,21 @@ function handleLocalCancel() {
   updateCanvasMeta();
   syncEmptyState();
   notifyCancelled();
-  announce('Trace cancelled. The last painted frame is kept.');
+  announce(terminalAnnouncement({ type: 'cancelled', hasFrame: Boolean(state.finalSvg || state.stats.elements) }));
   finalizeRun();
 }
 
 function notifyCancelled() {
   if (state.cancelNotified) return;
   state.cancelNotified = true;
-  toast('info', state.stats.elements > 0 || state.finalSvg
-    ? 'Trace cancelled — the last painted frame is kept.'
-    : 'Trace cancelled.');
+  toast(
+    'info',
+    state.stats.elements > 0 || state.finalSvg
+      ? 'Trace cancelled — the last painted frame is kept.'
+      : 'Trace cancelled.',
+    '',
+    { silent: true },
+  );
 }
 
 function failStream(message) {
@@ -1875,8 +2532,8 @@ function failStream(message) {
   dom.tracingTag.hidden = true;
   dom.stage.classList.remove('is-complete');
   addWarning(text, { toast: false });
-  toast('error', text, 'Trace failed');
-  announce(`Trace failed: ${text}`);
+  toast('error', text, 'Trace failed', { silent: true });
+  announce(terminalAnnouncement({ type: 'error', reason: text }));
   updateCanvasMeta();
   syncEmptyState();
 }
@@ -1884,6 +2541,8 @@ function failStream(message) {
 function finalizeRun() {
   if (!state.running) return;
   const type = state.terminalType || 'error';
+  // Capture this before hiding Cancel: the browser may blur it automatically.
+  const restoreTraceFocus = focusWasOnTraceOrBody();
 
   if (type !== 'done' && state.outputResetForRun) {
     flushPendingNow();
@@ -1931,11 +2590,15 @@ function finalizeRun() {
     }
   }
 
+  if (type === 'cancelled') beginCancelSettlement();
+
   updateStatsUI();
   updateCanvasMeta();
   syncEmptyState();
   updateControls();
   renderStatus();
+  state.pendingTraceFocus = restoreTraceFocus;
+  focusTraceAfterTerminal();
   state.outputResetForRun = false;
 }
 
@@ -1943,9 +2606,48 @@ function finalizeRun() {
 /* Cancel                                                              */
 /* ------------------------------------------------------------------ */
 
+function beginCancelSettlement() {
+  state.cancelPending = true;
+  if (state.cancelSettleTimer === null) {
+    state.cancelSettleStarted = performance.now();
+    const tick = () => {
+      if (!state.cancelPending) {
+        stopCancelSettlementTimer();
+        return;
+      }
+      if (performance.now() - state.cancelSettleStarted > CANCEL_SETTLE_TIMEOUT_MS) {
+        finishCancelSettlement();
+        return;
+      }
+      // /api/health tells us when the server has actually released the slot.
+      refreshHealth();
+    };
+    state.cancelSettleTimer = window.setInterval(tick, CANCEL_SETTLE_MS);
+    tick();
+  }
+  updateControls();
+  renderStatus();
+}
+
+function stopCancelSettlementTimer() {
+  if (state.cancelSettleTimer !== null) {
+    window.clearInterval(state.cancelSettleTimer);
+    state.cancelSettleTimer = null;
+  }
+}
+
+function finishCancelSettlement() {
+  state.cancelPending = false;
+  stopCancelSettlementTimer();
+  updateControls();
+  renderStatus();
+  focusTraceAfterTerminal();
+}
+
 function cancelJob() {
   if (!state.running || state.cancelRequested) return;
   state.cancelRequested = true;
+  beginCancelSettlement();
   updateControls();
 
   const id = state.jobId;
@@ -2051,6 +2753,17 @@ function stopModelsPoll() {
   }
 }
 
+/** Refresh /api/models shortly after a phase change (cleanup sizes lag a beat). */
+function scheduleModelsRefresh(delay = 400) {
+  if (state.models.refreshTimer !== null) {
+    window.clearTimeout(state.models.refreshTimer);
+  }
+  state.models.refreshTimer = window.setTimeout(() => {
+    state.models.refreshTimer = null;
+    refreshModels({ silent: true });
+  }, delay);
+}
+
 function selectedDtype() {
   const checked = dom.modelsDtypeInputs.find((input) => input.checked);
   return checked && checked.value === 'float16' ? 'float16' : 'bfloat16';
@@ -2078,9 +2791,12 @@ async function refreshModels({ silent = false } = {}) {
     state.models.payload = safe;
     state.models.signature = signature;
     state.models.error = '';
-    if (!safe.converting && !localConversionRunning() && state.models.cancelRequested) {
-      state.models.cancelRequested = false;
-      if (state.models.status === 'Cancelling conversion…') setModelsStatus('');
+    if (!safe.converting && !localConversionRunning()) {
+      state.models.settledUntilClear = false;
+      if (state.models.cancelRequested) {
+        state.models.cancelRequested = false;
+        if (state.models.status === 'Cancelling conversion…') setModelsStatus('');
+      }
     }
     if (changed) renderModels();
     else {
@@ -2104,6 +2820,7 @@ async function refreshModels({ silent = false } = {}) {
     state.models.loading = false;
     syncModelsControls();
     syncConversionPanel();
+    renderCleanup();
     updateControls();
   }
 }
@@ -2134,51 +2851,43 @@ function cleanupSnapshot() {
 function renderCleanup() {
   if (!dom.cleanupBtn) return;
   const cleanup = cleanupSnapshot();
-  const busy = modelsBusy() || localConversionRunning() || !state.online;
-  const orphanBytes = cleanup ? Number(cleanup.total_bytes) || 0 : 0;
-  const downloadBytes = cleanup ? Number(cleanup.download_bytes) || 0 : 0;
+  const converting =
+    Boolean(observedConversion()) || Boolean(cleanup && cleanup.conversion_active);
   const includeDownloads = Boolean(dom.cleanupDownloads && dom.cleanupDownloads.checked);
-  const bytes = orphanBytes + (includeDownloads ? downloadBytes : 0);
-  const stale = cleanup ? Number(cleanup.stale_runs) || 0 : 0;
-  const orphans = cleanup && Array.isArray(cleanup.orphan_models)
-    ? cleanup.orphan_models.length
-    : 0;
+  const view = cleanupView({
+    cleanup,
+    converting,
+    online: state.online,
+    includeDownloads,
+  });
+  const downloadBytes = cleanup ? Number(cleanup.download_bytes) || 0 : 0;
+  const traceBusy =
+    state.running ||
+    state.externalBusy ||
+    Boolean(state.models.selecting) ||
+    ['switching', 'loading'].includes(healthModelState(state.health));
+  const disabled = view.disabled || traceBusy || !state.online;
 
-  if (dom.cleanupSize) {
-    dom.cleanupSize.textContent = bytes > 0 ? fmt.bytes(bytes) : 'clean';
-  }
-  if (dom.cleanupCopy) {
-    if (!cleanup) {
-      dom.cleanupCopy.textContent = 'Open a running studio to inspect leftover conversion files.';
-    } else if (cleanup.conversion_active) {
-      dom.cleanupCopy.textContent =
-        'A conversion is running. Leftovers are removed automatically when it ends.';
-    } else if (orphanBytes > 0) {
-      dom.cleanupCopy.textContent =
-        `${stale} abandoned run${stale === 1 ? '' : 's'} and ` +
-        `${orphans} broken checkpoint${orphans === 1 ? '' : 's'} left on disk. ` +
-        'Valid checkpoints are never touched.';
-    } else if (downloadBytes > 0 && includeDownloads) {
-      dom.cleanupCopy.textContent =
-        'Only the cached download is selected. Valid checkpoints stay installed.';
-    } else {
-      dom.cleanupCopy.textContent =
-        'No abandoned conversion files or broken checkpoints. The cached download is optional.';
-    }
-  }
+  if (dom.cleanupSize) dom.cleanupSize.textContent = view.size;
+  if (dom.cleanupCopy) dom.cleanupCopy.textContent = view.copy;
   if (dom.cleanupDownloads) {
-    dom.cleanupDownloads.disabled = busy || downloadBytes <= 0;
+    dom.cleanupDownloads.disabled = view.downloadsDisabled || traceBusy || !state.online;
     dom.cleanupDownloads.parentElement.title =
       downloadBytes > 0
         ? `Cached download: ${fmt.bytes(downloadBytes)}`
         : 'Nothing cached';
   }
-  dom.cleanupBtn.disabled = busy || bytes <= 0;
-  dom.cleanupBtn.textContent = bytes > 0 ? `Clean up ${fmt.bytes(bytes)}` : 'Clean up';
+  dom.cleanupBtn.disabled = disabled;
+  dom.cleanupBtn.textContent =
+    view.converting || disabled || view.bytes <= 0
+      ? 'Clean up'
+      : `Clean up ${fmt.bytes(view.bytes)}`;
   if (dom.cleanupHint) {
-    dom.cleanupHint.textContent = busy
-      ? 'Unavailable while the studio is busy'
-      : 'Keeps every valid checkpoint';
+    dom.cleanupHint.textContent = view.converting
+      ? view.hint
+      : traceBusy || !state.online
+        ? 'Unavailable while the studio is busy'
+        : view.hint;
   }
 }
 
@@ -2317,13 +3026,16 @@ function syncConversionPanel() {
   const observed = state.models.payload && state.models.payload.converting
     ? state.models.payload.converting
     : null;
-  const external = Boolean(observed) && conv.status !== 'running';
-  const show =
-    localConversionRunning() ||
-    conv.status === 'done' ||
-    conv.status === 'error' ||
-    conv.status === 'cancelled' ||
-    external;
+  // A server payload can lag the terminal SSE frame. Once this dialog owns a
+  // terminal state, keep showing it until /api/models reports converting=null
+  // instead of flashing the external "in progress" path back on screen.
+  const view = conversionPanelView({
+    status: conv.status,
+    converting: observed,
+    settledUntilClear: state.models.settledUntilClear,
+  });
+  const external = view.external;
+  const show = view.show;
 
   dom.convertProgress.hidden = !show;
   if (!show) {
@@ -2432,6 +3144,7 @@ function clearObservedConversion() {
 
 function handleConversionDone(conv) {
   clearObservedConversion();
+  state.models.settledUntilClear = true;
   stopConversionTicker();
   dom.convertElapsed.textContent = fmt.clock(conversionElapsedSeconds());
   const name = modelName(conv.model || {});
@@ -2439,27 +3152,33 @@ function handleConversionDone(conv) {
   announce(`${name} converted and ready to use.`);
   state.models.signature = '';
   refreshModels({ silent: true });
+  scheduleModelsRefresh(500);
   refreshHealth();
 }
 
 function handleConversionError(conv) {
   clearObservedConversion();
+  state.models.settledUntilClear = true;
   stopConversionTicker();
   const copy = conversionErrorCopy(conv.error);
   toast('error', copy, 'Conversion failed');
   announce(`Conversion failed: ${copy}`);
   state.models.signature = '';
   refreshModels({ silent: true });
+  scheduleModelsRefresh(500);
   refreshHealth();
 }
 
 function handleConversionCancelled() {
   clearObservedConversion();
+  state.models.settledUntilClear = true;
   stopConversionTicker();
+  setModelsStatus('');
   toast('info', 'Conversion cancelled. Nothing was switched.');
   announce('Conversion cancelled.');
   state.models.signature = '';
   refreshModels({ silent: true });
+  scheduleModelsRefresh(500);
   refreshHealth();
 }
 
@@ -2474,6 +3193,7 @@ function failConversion(message) {
   handleConversionError(state.models.conversion);
   syncConversionPanel();
   syncModelsControls();
+  renderCleanup();
   updateControls();
 }
 
@@ -2483,6 +3203,7 @@ function finishConversionCancelled() {
   handleConversionCancelled();
   syncConversionPanel();
   syncModelsControls();
+  renderCleanup();
   updateControls();
 }
 
@@ -2502,6 +3223,7 @@ function handleConversionFrame(event) {
   }
   syncConversionPanel();
   syncModelsControls();
+  renderCleanup();
   updateControls();
 }
 
@@ -2572,6 +3294,7 @@ async function startConversion() {
   };
   state.models.startedAt = performance.now();
   state.models.cancelRequested = false;
+  state.models.settledUntilClear = false;
   state.models.externalSeenId = '';
   resetConversionTerminal();
   dom.convertProgress.hidden = false;
@@ -2585,7 +3308,12 @@ async function startConversion() {
   ensureConversionTicker();
   syncModelsControls();
   syncConversionPanel();
+  renderCleanup();
   updateControls();
+  // U13: refresh the cleanup snapshot as soon as the run starts so the
+  // in-flight working copy never reads as CLEAN.
+  refreshModels({ silent: true });
+  scheduleModelsRefresh(600);
 
   const controller = new AbortController();
   state.models.controller = controller;
@@ -2732,35 +3460,29 @@ async function selectModel(id) {
 
 function setLibraryCount(count) {
   const n = Math.max(0, Math.round(num(count, 0)));
+  state.libraryCount = n;
   dom.libraryCount.textContent = fmt.number(n);
   dom.libraryCount.setAttribute('aria-label', `${n} saved trace${n === 1 ? '' : 's'}`);
 }
 
-function setLibraryOpen(open) {
+function setLibraryOpen(open, { restoreFocus = true } = {}) {
+  const wasOpen = state.libraryOpen;
   state.libraryOpen = Boolean(open);
   dom.library.hidden = !state.libraryOpen;
   document.body.classList.toggle('library-open', state.libraryOpen);
   dom.libraryBtn.setAttribute('aria-expanded', String(state.libraryOpen));
   if (state.libraryOpen) {
-    setInspectorOpen(false);
-    setRailOpen(false);
+    setInspectorOpen(false, { focus: false, restoreFocus: false });
+    setRailOpen(false, { focus: false, restoreFocus: false });
     refreshLibrary();
-  }
-}
-
-function formatRelativeTime(created) {
-  const value = Number(created);
-  if (!Number.isFinite(value) || value <= 0) return 'saved';
-  const ms = value > 1e12 ? value : value * 1000;
-  const seconds = Math.max(0, (Date.now() - ms) / 1000);
-  if (seconds < 45) return 'just now';
-  if (seconds < 3600) return `${Math.max(1, Math.round(seconds / 60))}m ago`;
-  if (seconds < 86400) return `${Math.round(seconds / 3600)}h ago`;
-  if (seconds < 86400 * 7) return `${Math.round(seconds / 86400)}d ago`;
-  try {
-    return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  } catch {
-    return 'saved';
+    // The panel appears before its cards finish loading; land keyboard focus
+    // on the stable close control so the library is immediately usable.
+    dom.closeLibrary.focus();
+  } else if (wasOpen && restoreFocus) {
+    const active = document.activeElement;
+    if (!active || active === document.body || dom.library.contains(active)) {
+      dom.libraryBtn.focus();
+    }
   }
 }
 
@@ -2786,7 +3508,7 @@ function renderLibrary() {
     const open = document.createElement('button');
     open.type = 'button';
     open.className = 'lib-open';
-    open.setAttribute('aria-label', `Load trace from ${formatRelativeTime(item.created)}`);
+    open.setAttribute('aria-label', libraryOpenLabel(item));
 
     const thumb = document.createElement('span');
     thumb.className = 'lib-thumb';
@@ -2801,9 +3523,11 @@ function renderLibrary() {
     });
     const badge = document.createElement('span');
     badge.className = 'lib-badge';
-    const valid = item.valid !== false;
-    if (!valid) badge.classList.add('invalid');
-    badge.textContent = valid ? 'valid' : 'invalid';
+    const badgeInfo = libraryBadge(item);
+    if (badgeInfo.tone !== 'valid') badge.classList.add(badgeInfo.tone);
+    badge.textContent = badgeInfo.text;
+    badge.title = badgeInfo.title;
+    badge.setAttribute('aria-label', badgeInfo.title);
     thumb.append(img, badge);
 
     const meta = document.createElement('span');
@@ -2817,13 +3541,21 @@ function renderLibrary() {
       : '— tok';
     meta.append(time, tokens);
 
-    open.append(thumb, meta);
+    const model = document.createElement('span');
+    model.className = 'lib-model';
+    model.textContent = libraryModelName(item);
+    model.title = inspectorBackendTitle({
+      model: item.model,
+      backend: item.backend,
+    });
+
+    open.append(thumb, meta, model);
     open.addEventListener('click', () => loadLibraryItem(item, open));
 
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'lib-delete';
-    del.setAttribute('aria-label', 'Delete saved trace');
+    del.setAttribute('aria-label', libraryDeleteLabel(item));
     del.innerHTML =
       '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M3.5 4.5h9M6.5 4.5V3h3v1.5M5 4.5l.5 8h5l.5-8" stroke-linecap="round" stroke-linejoin="round"></path></svg>';
     del.addEventListener('click', (event) => {
@@ -2870,6 +3602,47 @@ async function refreshLibrary({ silent = false } = {}) {
   }
 }
 
+function imageDimensions(url) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () =>
+      resolve({
+        width: img.naturalWidth || 0,
+        height: img.naturalHeight || 0,
+      });
+    img.onerror = () => resolve({ width: 0, height: 0 });
+    img.src = url;
+  });
+}
+
+/** Fetch a saved trace's source PNG; never make the trace itself depend on it. */
+async function fetchLibrarySource(item, token) {
+  if (!item || item.has_source === false) return null;
+  const controller = new AbortController();
+  state.loadedSourceController = controller;
+  try {
+    const res = await fetch(`/api/library/${encodeURIComponent(item.id)}/source`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    if (!blob || blob.size === 0) return null;
+    const url = URL.createObjectURL(blob);
+    const dims = await imageDimensions(url);
+    if (state.loadedSourceSeq !== token) {
+      URL.revokeObjectURL(url);
+      return null;
+    }
+    return { url, width: dims.width, height: dims.height, name: 'trace input' };
+  } catch {
+    return null;
+  } finally {
+    if (state.loadedSourceController === controller) state.loadedSourceController = null;
+  }
+}
+
 async function loadLibraryItem(item, button) {
   if (state.running) {
     toast('warn', 'Cancel the current trace before loading a saved one.');
@@ -2877,6 +3650,16 @@ async function loadLibraryItem(item, button) {
   }
   if (!item || !item.id) return;
   if (button) button.disabled = true;
+
+  // Clear every trace of the previous source before the new trace paints.
+  releaseImage();
+  state.demoPreview = null;
+  clearLoadedTraceView();
+  state.loadedTraceId = String(item.id);
+  updateFileUI();
+  const sourceToken = state.loadedSourceSeq;
+  const sourcePromise = fetchLibrarySource(item, sourceToken);
+
   try {
     const res = await fetch(`/api/library/${encodeURIComponent(item.id)}/svg`, {
       method: 'GET',
@@ -2885,6 +3668,7 @@ async function loadLibraryItem(item, button) {
     if (!res.ok) throw new Error(`The server returned ${res.status}.`);
     const text = await res.text();
     const root = parseSvgText(text);
+    if (state.loadedSourceSeq !== sourceToken) return;
 
     state.pendingOps.length = 0;
     state.frameScheduled = false;
@@ -2898,11 +3682,12 @@ async function loadLibraryItem(item, button) {
     state.firstTokenAt = 0;
     state.activePhase = '';
     state.phaseStartedAt = 0;
-    state.demoPreview = null;
+    state.truncated = item.truncated === true;
+    state.model = item.model && typeof item.model === 'object' ? item.model : null;
+    state.backend = item.backend ? String(item.backend) : state.backend;
     clearCompleteFlash();
     fadeOutUnderlay();
     stopClock();
-    updateFileUI();
     state.jobId = String(item.id);
     state.jobShort = state.jobId.slice(0, 8);
     state.libraryId = String(item.id);
@@ -2932,22 +3717,45 @@ async function loadLibraryItem(item, button) {
     dom.paper.classList.remove('is-streaming');
     dom.tracingTag.hidden = true;
     dom.emptyState.hidden = true;
-    dom.statBackend.textContent = backendLabelFromName(item.backend);
+    renderBackendStat();
     setProgress(0);
+    if (state.invalid) {
+      addWarning('This saved trace is marked invalid.', { toast: false });
+    }
+    if (state.truncated) {
+      addWarning(
+        'This saved trace is partial — the model stopped before closing the SVG.',
+        { toast: false },
+      );
+    }
     renderWarnings();
     updateStatsUI();
     updateCanvasMeta();
     updateControls();
     renderStatus();
 
-    if (state.invalid) {
-      addWarning('This saved trace is marked invalid.', { toast: false });
+    // The source swap is best-effort: a trace without a saved input still
+    // loads and the rail is labelled "Input for the next run".
+    const loaded = await sourcePromise;
+    if (state.loadedTraceId === String(item.id) && !state.image) {
+      if (state.loadedSource && state.loadedSource.url && !loaded) {
+        URL.revokeObjectURL(state.loadedSource.url);
+      }
+      state.loadedSource = loaded;
+      updateFileUI();
+      updateCanvasMeta();
     }
+
+    if (state.loadedSourceSeq !== sourceToken) return;
     toast('success', 'Saved trace loaded onto the canvas.');
     announce('Saved trace loaded onto the canvas.');
     if (window.matchMedia('(max-width: 760px)').matches) setLibraryOpen(false);
   } catch (error) {
-    toast('error', error && error.message ? error.message : 'Could not load that trace.');
+    if (state.loadedSourceSeq === sourceToken) {
+      clearLoadedTraceView();
+      updateFileUI();
+      toast('error', error && error.message ? error.message : 'Could not load that trace.');
+    }
   } finally {
     if (button) button.disabled = false;
   }
@@ -2955,11 +3763,10 @@ async function loadLibraryItem(item, button) {
 
 async function deleteLibraryItem(item) {
   if (!item || !item.id) return;
-  const when = formatRelativeTime(item.created);
   const ok = await askConfirm({
     kicker: 'Delete trace',
     title: 'Remove this trace?',
-    copy: `This deletes the ${when} trace and its source image from the local library. It cannot be undone.`,
+    copy: deleteTraceCopy(item),
     confirm: 'Delete',
   });
   if (!ok) return;
@@ -3036,7 +3843,10 @@ function downloadSvg() {
     new Blob([state.finalSvg], { type: 'image/svg+xml;charset=utf-8' }),
     `${downloadBaseName()}.svg`,
   );
-  toast('success', 'SVG downloaded.');
+  toast(
+    state.truncated ? 'warn' : 'success',
+    downloadNotice({ truncated: state.truncated, format: 'SVG' }),
+  );
 }
 
 async function downloadPng() {
@@ -3078,7 +3888,12 @@ async function downloadPng() {
       }, 'image/png');
     });
     downloadBlob(pngBlob, `${downloadBaseName()}.png`);
-    toast('success', 'PNG exported at 2048 × 2048 on paper.');
+    toast(
+      state.truncated ? 'warn' : 'success',
+      state.truncated
+        ? downloadNotice({ truncated: true, format: 'PNG' })
+        : 'PNG exported at 2048 × 2048 on paper.',
+    );
   } catch (error) {
     toast('error', error && error.message ? error.message : 'PNG export failed.');
   } finally {
@@ -3128,6 +3943,69 @@ function fallbackCopy(text) {
 /* Drawers                                                             */
 /* ------------------------------------------------------------------ */
 
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  'summary',
+  '[tabindex]:not([tabindex="-1"])',
+].join(',');
+
+function isVisibleControl(el) {
+  if (!el || !el.isConnected) return false;
+  if (el.closest('[hidden]')) return false;
+  const style = window.getComputedStyle(el);
+  if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+
+/** First keyboard-reachable control in a container (used when a drawer opens). */
+function firstFocusableControl(root) {
+  if (!root) return null;
+  for (const el of root.querySelectorAll(FOCUSABLE_SELECTOR)) {
+    if (isVisibleControl(el)) return el;
+  }
+  return null;
+}
+
+function focusFirstControl(root, fallback) {
+  const target = firstFocusableControl(root) || fallback;
+  if (target && typeof target.focus === 'function') {
+    target.focus({ preventScroll: false });
+  }
+}
+
+function isRailDrawer() {
+  return window.matchMedia('(max-width: 760px)').matches;
+}
+
+function isInspectorDrawer() {
+  return window.matchMedia('(max-width: 1100px)').matches;
+}
+
+/** Apply the closed-drawer contract without touching desktop layout. */
+function syncDrawerA11y() {
+  const railOpen = document.body.classList.contains('rail-open');
+  const inspectorOpen = document.body.classList.contains('inspector-open');
+  for (const [el, drawer, open] of [
+    [dom.rail, isRailDrawer(), railOpen],
+    [dom.inspector, isInspectorDrawer(), inspectorOpen],
+  ]) {
+    if (!el) continue;
+    const view = drawerA11yState({ drawer, open });
+    if (view.inert) {
+      el.setAttribute('inert', '');
+      el.setAttribute('aria-hidden', 'true');
+    } else {
+      el.removeAttribute('inert');
+      el.removeAttribute('aria-hidden');
+    }
+  }
+}
+
 function updateScrim() {
   const open =
     document.body.classList.contains('inspector-open') ||
@@ -3135,33 +4013,60 @@ function updateScrim() {
   dom.scrim.hidden = !open;
 }
 
-function setInspectorOpen(open) {
+function setInspectorOpen(open, { focus = true, restoreFocus = true } = {}) {
   const next = Boolean(open);
+  const wasOpen = document.body.classList.contains('inspector-open');
+  if (next) {
+    // Mutual exclusion: close the rail without bouncing focus through its
+    // toggle while the inspector is taking focus.
+    setRailOpen(false, { focus: false, restoreFocus: false });
+    setLibraryOpen(false, { restoreFocus: false });
+  }
   document.body.classList.toggle('inspector-open', next);
   dom.inspectorToggle.setAttribute('aria-expanded', String(next));
-  if (next) {
-    setLibraryOpen(false);
-    setRailOpen(false);
-  }
+  syncDrawerA11y();
   updateScrim();
+  if (next && focus) {
+    focusFirstControl(dom.inspector, dom.inspectorToggle);
+  } else if (!next && wasOpen && restoreFocus) {
+    const active = document.activeElement;
+    if (!active || active === document.body || dom.inspector.contains(active)) {
+      dom.inspectorToggle.focus();
+    }
+  }
 }
 
-function setRailOpen(open) {
+function setRailOpen(open, { focus = true, restoreFocus = true } = {}) {
   const next = Boolean(open);
+  const wasOpen = document.body.classList.contains('rail-open');
+  if (next) {
+    setInspectorOpen(false, { focus: false, restoreFocus: false });
+    setLibraryOpen(false, { restoreFocus: false });
+  }
   document.body.classList.toggle('rail-open', next);
   dom.railToggle.setAttribute('aria-expanded', String(next));
-  if (next) {
-    setLibraryOpen(false);
-    setInspectorOpen(false);
-  }
+  syncDrawerA11y();
   updateScrim();
+  if (next && focus) {
+    focusFirstControl(dom.rail, dom.railToggle);
+  } else if (!next && wasOpen && restoreFocus) {
+    const active = document.activeElement;
+    if (!active || active === document.body || dom.rail.contains(active)) {
+      dom.railToggle.focus();
+    }
+  }
 }
 
 function closeDrawers() {
+  const inspectorWasOpen = document.body.classList.contains('inspector-open');
+  const railWasOpen = document.body.classList.contains('rail-open');
   document.body.classList.remove('inspector-open', 'rail-open');
   dom.inspectorToggle.setAttribute('aria-expanded', 'false');
   dom.railToggle.setAttribute('aria-expanded', 'false');
+  syncDrawerA11y();
   updateScrim();
+  if (railWasOpen) dom.railToggle.focus();
+  else if (inspectorWasOpen) dom.inspectorToggle.focus();
 }
 
 /* ------------------------------------------------------------------ */
@@ -3188,9 +4093,16 @@ function bindEvents() {
   dom.previewImg.addEventListener('load', () => {
     const src = dom.previewImg.getAttribute('src');
     let changed = false;
-    if (state.image && state.image.url === src) {
-      state.image.width = dom.previewImg.naturalWidth || state.image.width;
-      state.image.height = dom.previewImg.naturalHeight || state.image.height;
+    if (
+      state.image &&
+      (state.image.url === src || (state.preview.url && state.preview.url === src))
+    ) {
+      if (state.image.url === src) {
+        state.image.width = dom.previewImg.naturalWidth || state.image.width;
+        state.image.height = dom.previewImg.naturalHeight || state.image.height;
+        state.image.decoded = Boolean(dom.previewImg.naturalWidth);
+      }
+      if (state.preview.fallbackPending) completeBrowserFallback();
       changed = true;
     } else if (state.demoPreview && state.demoPreview.url === src) {
       state.demoPreview.width = dom.previewImg.naturalWidth || state.demoPreview.width;
@@ -3200,13 +4112,22 @@ function bindEvents() {
     if (changed) {
       updateFileUI();
       updateCanvasMeta();
+      updateControls();
     }
   });
 
   dom.previewImg.addEventListener('error', () => {
     const src = dom.previewImg.getAttribute('src');
-    if (state.image && state.image.url === src) {
-      toast('warn', 'That image could not be previewed. The server may still be able to read it.');
+    if (!state.image || (state.image.url !== src && state.preview.url !== src)) return;
+    if (state.image.url === src) state.image.decoded = false;
+    if (state.preview.fallbackPending) {
+      failPreview(
+        state.preview.token,
+        'This image format cannot be previewed in the browser. Start a current studio server to preview HEIC and AVIF files.',
+      );
+    } else if (state.preview.status === 'ready' && state.preview.fallback) {
+      failPreview(state.preview.token, 'The image preview could not be displayed.');
+    } else {
       updateFileUI();
     }
   });
@@ -3219,10 +4140,29 @@ function bindEvents() {
   });
 
   dom.tempRange.addEventListener('input', setTemperatureFill);
+  dom.maxTokens.addEventListener('change', () => {
+    syncTokenControl();
+    if (dom.maxTokens.value !== 'custom') {
+      const value = clampTokenBudget(dom.maxTokens.value);
+      if (value !== null) persistTokenBudget(value);
+    }
+  });
+  dom.customTokens.addEventListener('change', () => {
+    const value = clampTokenBudget(dom.customTokens.value);
+    if (value !== null) {
+      dom.customTokens.value = String(value);
+      persistTokenBudget(value);
+    }
+  });
   dom.traceBtn.addEventListener('click', () => startJob());
   dom.cancelBtn.addEventListener('click', cancelJob);
   dom.demoBtn.addEventListener('click', () => startJob({ demo: true }));
   dom.emptyDemoBtn.addEventListener('click', () => startJob({ demo: true }));
+  if (dom.emptyChooseBtn) {
+    dom.emptyChooseBtn.addEventListener('click', () => {
+      if (!state.running) dom.fileInput.click();
+    });
+  }
 
   dom.modelsBtn.addEventListener('click', openModels);
   dom.modelsClose.addEventListener('click', closeModels);
@@ -3360,8 +4300,15 @@ function bindEvents() {
   const narrowInspector = window.matchMedia('(max-width: 1100px)');
   const narrowRail = window.matchMedia('(max-width: 760px)');
   const onViewportChange = () => {
-    if (!narrowInspector.matches) setInspectorOpen(false);
-    if (!narrowRail.matches) setRailOpen(false);
+    if (!narrowInspector.matches) {
+      document.body.classList.remove('inspector-open');
+      dom.inspectorToggle.setAttribute('aria-expanded', 'false');
+    }
+    if (!narrowRail.matches) {
+      document.body.classList.remove('rail-open');
+      dom.railToggle.setAttribute('aria-expanded', 'false');
+    }
+    syncDrawerA11y();
     updateScrim();
   };
   if (narrowInspector.addEventListener) {
@@ -3390,7 +4337,13 @@ function bindEvents() {
     }
     stopModelsPoll();
     stopConversionTicker();
+    stopCancelSettlementTimer();
+    if (state.models.refreshTimer !== null) {
+      window.clearTimeout(state.models.refreshTimer);
+      state.models.refreshTimer = null;
+    }
     releaseImage();
+    releaseLoadedSource();
     if (state.demoSourceUrl) URL.revokeObjectURL(state.demoSourceUrl);
   });
 }
@@ -3402,7 +4355,9 @@ function bindEvents() {
 function init() {
   live = createLiveSvg(dom.liveSvg);
   bindEvents();
+  syncDrawerA11y();
   setTemperatureFill();
+  restoreTokenBudget();
   resetTimeline();
   resetStatsUI();
   updateFileUI();

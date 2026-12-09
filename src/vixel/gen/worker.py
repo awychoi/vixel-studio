@@ -21,10 +21,11 @@ import asyncio
 import collections
 import logging
 import queue
+import re
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,20 @@ PROGRESS_INTERVAL = 0.25
 MAX_SNAPSHOTS = 20
 ERROR_MESSAGE_LIMIT = 400
 STOP_JOIN_TIMEOUT = 3.0
+MAX_USER_WARNINGS = 5
+TRUNCATION_WARNING = (
+    "Output ended before </svg>; the partial SVG was closed automatically."
+)
+
+_CLOSE_SVG_RE = re.compile(r"</\s*svg\s*>", re.IGNORECASE)
+_SELF_CLOSING_SVG_RE = re.compile(r"<svg\b[^>]*?/\s*>", re.IGNORECASE)
+_TRUNCATION_DETAIL_RE = re.compile(r"truncat|no closing </svg>", re.IGNORECASE)
+_AUTO_CLOSE_DETAIL_RE = re.compile(
+    r"auto-closed \d+ (?:open|unclosed) element", re.IGNORECASE
+)
+_ALLOWLIST_DETAIL_RE = re.compile(
+    r"^dropped \d+ attribute\(s\) not in the allowlist\.?$", re.IGNORECASE
+)
 
 
 @dataclass
@@ -116,6 +131,76 @@ def _short_error(exc: BaseException) -> str:
     if len(message) > ERROR_MESSAGE_LIMIT:
         message = message[: ERROR_MESSAGE_LIMIT - 1] + "…"
     return message
+
+
+def _describe_backend(backend: Backend) -> dict[str, Any]:
+    """Best-effort ``backend.describe()``; never fail a job over metadata."""
+    describe = getattr(backend, "describe", None)
+    if not callable(describe):
+        return {}
+    try:
+        value = describe()
+    except Exception:  # noqa: BLE001 - provenance is descriptive only
+        logger.debug("backend.describe() failed while building job metadata", exc_info=True)
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _model_metadata(backend: Backend) -> dict[str, Any]:
+    """Checkpoint provenance shared by the ``job``/``done`` events and library.
+
+    Only four provider-neutral keys are exposed.  Unknown values stay ``None``
+    so clients can render "unknown" instead of guessing a dtype or bit width;
+    ``backend`` (the engine id) remains on the events for compatibility.
+    """
+    described = _describe_backend(backend)
+    name = described.get("name")
+    if not isinstance(name, str) or not name.strip():
+        if backend.id == "demo":
+            trace = described.get("trace")
+            name = (
+                f"Demo ({trace})"
+                if isinstance(trace, str) and trace.strip()
+                else "Demo (recorded trace)"
+            )
+        else:
+            name = described.get("model")
+    if not isinstance(name, str) or not name.strip():
+        name = str(backend.id) if backend.id else "unknown"
+
+    dtype = described.get("dtype")
+    if not isinstance(dtype, str) or not dtype.strip():
+        dtype = None
+
+    bits = described.get("bits")
+    if isinstance(bits, bool) or not isinstance(bits, int):
+        bits = None
+
+    path = described.get("path")
+    if isinstance(path, Path):
+        path = str(path)
+    if not isinstance(path, str) or not path.strip():
+        path = None
+
+    return {
+        "name": name.strip(),
+        "dtype": dtype,
+        "bits": bits,
+        "path": path,
+    }
+
+
+def _looks_truncated(raw: str, details: Iterable[str]) -> bool:
+    """True when the raw stream stopped before a closing ``</svg>``.
+
+    The raw text is authoritative; scanner/repair messages are accepted as
+    corroborating evidence because they also detect a missing root close.
+    """
+    if raw.strip() and not (
+        _CLOSE_SVG_RE.search(raw) or _SELF_CLOSING_SVG_RE.search(raw)
+    ):
+        return True
+    return any(_TRUNCATION_DETAIL_RE.search(detail) for detail in details)
 
 
 def _clear_mlx_cache() -> None:
@@ -592,6 +677,7 @@ class GeneratorService:
         deltas: list[str] = []
         warnings: list[str] = []
         seen_warnings: set[str] = set()
+        truncation_details: list[str] = []
         pending_ops: list[dict[str, Any]] = []
         pending_code: list[str] = []
         tokens = 0
@@ -602,19 +688,64 @@ class GeneratorService:
         cancelled = False
         prefill_emitted = False
         streaming = False
+        truncated = False
+        model_metadata = _model_metadata(backend)
 
-        def note_warnings(items: Any) -> None:
+        def add_warning(message: str, *, force: bool = False) -> None:
+            """Record one user-facing warning, deduped and capped."""
+            text = " ".join(str(message).split())
+            if not text or text in seen_warnings:
+                return
+            if len(warnings) >= MAX_USER_WARNINGS:
+                if not force:
+                    logger.debug(
+                        "job %s: warning cap reached; suppressed %r", handle.id, text
+                    )
+                    return
+                # Truncation is the actionable warning; make room for it.
+                removed = warnings.pop()
+                seen_warnings.discard(removed)
+                logger.debug(
+                    "job %s: dropped %r to keep the truncation warning", handle.id, removed
+                )
+            seen_warnings.add(text)
+            warnings.append(text)
+            sink.emit("warning", message=text)
+
+        def note_warnings(items: Any, *, evidence: bool = False) -> None:
+            """Filter backend/repair diagnostics into user-facing warnings.
+
+            Scanner/repair/sanitizer internals are implementation jargon:
+            allowlist-attribute drops are debug-only, and truncation/auto-close
+            variants are collapsed into one message once the raw stream is
+            known to have ended early.  Only scanner/repair messages count as
+            truncation evidence; backend diagnostics are not proof of it.
+            """
             if isinstance(items, str):
                 items = [items]
             for message in items or []:
                 if not message:
                     continue
-                text = str(message)
-                if text in seen_warnings:
+                text = str(message).strip()
+                if not text:
                     continue
-                seen_warnings.add(text)
-                warnings.append(text)
-                sink.emit("warning", message=text)
+                if evidence and text not in truncation_details:
+                    truncation_details.append(text)
+                if _ALLOWLIST_DETAIL_RE.match(text):
+                    logger.debug(
+                        "job %s: sanitizer dropped attributes (debug only): %s",
+                        handle.id,
+                        text,
+                    )
+                    continue
+                if _TRUNCATION_DETAIL_RE.search(text) or _AUTO_CLOSE_DETAIL_RE.search(text):
+                    logger.debug(
+                        "job %s: repair truncation detail (debug only): %s",
+                        handle.id,
+                        text,
+                    )
+                    continue
+                add_warning(text)
 
         def flush() -> None:
             nonlocal last_flush
@@ -644,6 +775,7 @@ class GeneratorService:
                 "ttft": round(first_chunk_at - gen_started, 3) if first_chunk_at else 0.0,
                 "bytes": raw_bytes,
                 "drawable": drawable,
+                "truncated": truncated,
             }
 
         def enter_state(state: str) -> None:
@@ -654,6 +786,7 @@ class GeneratorService:
             sink.emit(
                 "job",
                 backend=backend.id,
+                model=dict(model_metadata),
                 params=asdict(params),
                 source_sha256=image.sha256 if image is not None else None,
             )
@@ -708,7 +841,7 @@ class GeneratorService:
                         ops = scanner.feed(text)
                         if ops:
                             pending_ops.extend(ops)
-                        note_warnings(scanner.warnings)
+                        note_warnings(scanner.warnings, evidence=True)
                     tokens += chunk_tokens
 
                     if len(pending_ops) >= FLUSH_OPS or (now - last_flush) >= FLUSH_INTERVAL:
@@ -744,7 +877,7 @@ class GeneratorService:
             finish_ops = scanner.finish()
             if finish_ops:
                 pending_ops.extend(finish_ops)
-            note_warnings(scanner.warnings)
+            note_warnings(scanner.warnings, evidence=True)
             flush()
 
             if cancelled:
@@ -771,7 +904,7 @@ class GeneratorService:
                 logger.exception("repair_svg raised for job %s", handle.id)
                 repaired = ""
                 repair_warnings = ["internal error while repairing SVG"]
-            note_warnings(repair_warnings)
+            note_warnings(repair_warnings, evidence=True)
             if repaired:
                 try:
                     repaired, document_warnings = sanitize_document(repaired)
@@ -798,6 +931,12 @@ class GeneratorService:
                 )
                 return
 
+            # A repaired document is still valid XML; truncation is a separate
+            # fact about how generation ended (partial art, not an error).
+            truncated = _looks_truncated(raw, truncation_details)
+            if truncated:
+                add_warning(TRUNCATION_WARNING, force=True)
+
             valid = False
             drawable = 0
             try:
@@ -819,9 +958,11 @@ class GeneratorService:
                 library_id = self.library.new_id()
                 meta = {
                     "backend": backend.id,
+                    "model": dict(model_metadata),
                     "params": asdict(params),
                     "stats": stats,
                     "valid": valid,
+                    "truncated": truncated,
                     "warnings": list(warnings),
                     "source_sha256": image.sha256 if image is not None else None,
                     "title": f"Vixel {backend.id} {time.strftime('%Y-%m-%d %H:%M:%S')}",
@@ -854,6 +995,8 @@ class GeneratorService:
                 "done",
                 svg=repaired,
                 valid=valid,
+                truncated=truncated,
+                model=dict(model_metadata),
                 warnings=list(warnings),
                 stats=stats,
                 library_id=library_id,
