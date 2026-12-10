@@ -1,5 +1,6 @@
 """Vixel Studio command line.
 
+    vixel                          start the studio and open the browser
     vixel serve [--port N] [--backend auto|mlx|fake] [--open]
     vixel demo
     vixel doctor
@@ -282,7 +283,9 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_fetch_model(argparse.Namespace(rest=argv[1:]))
     parser = build_parser()
     if not argv:
-        argv = ["serve"]
+        # Shortest useful invocation: `vixel` starts the studio and opens it.
+        # `vixel serve` remains the explicit, no-browser form.
+        argv = ["serve", "--open"]
     args = parser.parse_args(argv)
     if not hasattr(args, "func"):
         parser.print_help()

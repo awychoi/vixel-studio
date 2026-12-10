@@ -1,0 +1,20 @@
+#!/bin/sh
+# Short Vixel Studio launcher.
+#
+#   ./vixel          start the studio and open the browser
+#   ./vixel demo     replay the bundled demo (no weights needed)
+#   ./vixel serve    server only; prints the URL
+#   ./vixel --help
+#
+# A thin wrapper around `uv run vixel`, so the environment is always synced.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$here"
+
+if ! command -v uv >/dev/null 2>&1; then
+    echo "error: uv is not installed; see https://docs.astral.sh/uv/" >&2
+    exit 1
+fi
+
+exec uv run vixel "$@"

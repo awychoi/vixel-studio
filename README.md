@@ -26,22 +26,27 @@ token. Everything runs on your Mac — no account, no upload, no cloud round-tri
 ```bash
 uv sync --extra dev
 
+uv run vixel            # start the studio and open the browser
 uv run vixel demo       # bundled trace, no weights, no MLX
-uv run vixel serve      # real model; needs weights + the mlx extra
+uv run vixel serve      # server only; prints the URL
 ```
 
-`vixel demo` opens the UI in demo mode. `vixel serve` prints the URL (pass `--open` to
-launch a browser) and uses the MLX backend; if the model is missing it reports
-`model_unavailable` and tells you how to fetch it. For real generation also install MLX:
+`uv run vixel` is the short form: it starts the studio and opens the page. `uv run vixel
+demo` opens the bundled demo, and `uv run vixel serve` runs the server without opening a
+browser (add `--open` for that). The real backend uses MLX; if the model is missing it
+reports `model_unavailable` and tells you how to fetch it. For real generation also install
+MLX:
 
 ```bash
 uv sync --extra dev --extra mlx
 uv run vixel doctor     # check Python, MLX, model dirs, port, demo trace
 ```
 
-You can also double-click **`run.command`** in Finder (or run `./run.command`). It starts
-`vixel serve --open` on `$VIXEL_PORT` (default `8765`) and appends console output to
-`artifacts/server.log`.
+For an even shorter command, run **`./vixel`** from the repo (a thin wrapper around `uv run
+vixel`; `./vixel demo` and `./vixel serve` also work), or put the repo on your `PATH` to use
+a bare `vixel`. You can also double-click **`run.command`** in Finder (or run
+`./run.command`). It starts `vixel serve --open` on `$VIXEL_PORT` (default `8765`) and
+appends console output to `artifacts/server.log`.
 
 ## Getting the model
 
@@ -135,7 +140,9 @@ VIXEL_MODEL_DIR=models/Unlimited-SVG-bf16 uv run vixel serve
 
 ## Using the studio
 
-1. Run `uv run vixel serve` (or demo) and open the printed URL.
+1. Run `uv run vixel` (or `./vixel`); it starts the studio and opens the browser.
+   `uv run vixel demo` opens the bundled demo, and `uv run vixel serve` prints the URL if
+   you prefer to open it yourself.
 2. Drop, paste, or choose an image — PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC/HEIF
    (iPhone photos), or AVIF. `/api/preview` decodes it server-side (including HEIC and
    AVIF, which Chromium cannot read) and returns a small preview, the real dimensions, and
