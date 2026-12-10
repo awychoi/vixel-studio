@@ -51,6 +51,7 @@ Every session keeps the source image, the repaired SVG, the raw token trace, and
 - `model_unavailable` means MLX or a checkpoint is missing. Run `uv sync --extra mlx`, then `uv run vixel fetch-model`.
 - For a port conflict, pass `--port 8766` or set `VIXEL_PORT`.
 - A run that stops before `</svg>` is kept as partial and stays downloadable. Lower the temperature or raise the token budget for another attempt.
+- Closing the browser does **not** unload the model. The model belongs to the server process in the terminal (or the `run.command` window) and is loaded when that server starts; a browser tab only connects to it. It stays loaded until you Ctrl+C the server or close its terminal window. Closing a tab cancels an in-flight trace (the client aborts the stream), but the model stays ready for the next tab. If you start `uv run vixel` again while a server is already on the port, the CLI reuses that running studio instead of loading a second model; switching checkpoints in **Models** replaces the loaded model while the server continues.
 
 <details>
 <summary>Technical details</summary>
