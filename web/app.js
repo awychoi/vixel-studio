@@ -3187,6 +3187,16 @@ function finalizeRun() {
   dom.stage.classList.remove('is-running');
   dom.stage.setAttribute('aria-busy', 'false');
   dom.paper.classList.remove('is-streaming');
+  // During streaming, open shapes hide their fill (see live.js/style.css).
+  // At the terminal state, restore it so a partial or cancelled canvas matches
+  // the saved SVG; a completed run has already swapped in the authoritative root.
+  try {
+    for (const el of Array.from(dom.liveSvg.querySelectorAll('.is-drawing'))) {
+      el.classList.remove('is-drawing');
+    }
+  } catch {
+    /* detached canvas */
+  }
   dom.tracingTag.hidden = true;
   dom.cancelBtn.hidden = true;
   dom.cancelBtn.disabled = false;

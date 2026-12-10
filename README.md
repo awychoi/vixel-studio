@@ -161,7 +161,10 @@ VIXEL_MODEL_DIR=models/Unlimited-SVG-bf16 uv run vixel serve
    much earlier. Short trial runs (1,000–2,500 tokens) are a cheap way to check composition
    before spending a full budget.
 4. Watch the SVG stream in; when it finishes the studio repairs and validates it, then
-   offers **Download SVG**, **Download PNG**, and **Copy SVG**. The stage footer's
+   offers **Download SVG**, **Download PNG**, and **Copy SVG**. While a filled path is
+   still being written it shows its stroke only and gets its fill when the shape closes,
+   so a half-written path does not flash as a distracting wedge; the final SVG and
+   exports keep every fill. The stage footer's
    persistent **Crop** toggle (default on) trims empty letterbox margins from both
    downloads when the drawing covers less than 92% of the canvas; the stored SVG and the
    live canvas are unchanged, and **Copy** honours the same Crop setting. "Valid SVG" means

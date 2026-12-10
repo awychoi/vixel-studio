@@ -18,6 +18,11 @@ const BLOCKED_TAGS = new Set([
   'video',
 ]);
 const NAME_RE = /^[A-Za-z][A-Za-z0-9_.-]*$/;
+// Shapes whose geometry grows token by token. Their fill is muted while the
+// element is open so a half-written filled path cannot flash as a wedge; the
+// stroke still streams. The class is removed when the element closes.
+const DRAWING_TAGS = new Set(['path', 'polygon', 'polyline']);
+const DRAWING_CLASS = 'is-drawing';
 
 function isElementLike(value) {
   return Boolean(
@@ -184,6 +189,13 @@ export function createLiveSvg(svgEl) {
         if (!el) return false;
         setAttributes(el, op.attrs);
         if (!appendToTop(el)) return false;
+        if (DRAWING_TAGS.has(String(op.name).toLowerCase())) {
+          try {
+            el.classList.add(DRAWING_CLASS);
+          } catch {
+            /* detached element */
+          }
+        }
         stack.push({ name: op.name, el, root: false });
         created += 1;
         return true;
@@ -230,6 +242,16 @@ export function createLiveSvg(svgEl) {
         // a matching frame and close through it; if nothing matches, ignore.
         for (let i = stack.length - 1; i > 0; i -= 1) {
           if (stack[i].name === name) {
+            for (let j = stack.length - 1; j >= i; j -= 1) {
+              const el = stack[j].el;
+              if (el && el.classList) {
+                try {
+                  el.classList.remove(DRAWING_CLASS);
+                } catch {
+                  /* detached element */
+                }
+              }
+            }
             stack.length = i;
             return true;
           }

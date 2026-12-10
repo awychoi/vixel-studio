@@ -1209,6 +1209,13 @@ input[type="range"]::-moz-range-thumb {
   overflow: hidden;
 }
 
+/* A filled path that is still receiving points can look like a large wedge.
+   Show its stroke while it is open and restore the fill on close; the source
+   SVG and the final canvas keep every fill. */
+#liveSvg .is-drawing {
+  fill: none !important;
+}
+
 .paper-underlay {
   position: absolute;
   inset: 0;
