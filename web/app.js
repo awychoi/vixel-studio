@@ -4489,18 +4489,15 @@ async function loadLibraryItem(item, button) {
     }
 
     if (state.loadedSourceSeq !== sourceToken) return;
+    // Restoring is a direct response to a click, not a background event: the
+    // canvas/inspector already change visibly, so no toast (the screen-reader
+    // announcement below is the only non-visual feedback). Clicking through
+    // sessions used to stack identical "Session restored" toasts.
     if (state.truncated) {
-      toast(
-        'warn',
-        'Session restored — partial output; the model stopped before closing the SVG.',
-        'Partial',
-        { silent: true },
-      );
       announce(
         'Session restored — partial output; the model stopped before closing the SVG.',
       );
     } else {
-      toast('success', 'Session restored onto the canvas.', '', { silent: true });
       announce('Session restored onto the canvas.');
     }
     if (window.matchMedia('(max-width: 760px)').matches) {
