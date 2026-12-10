@@ -14,4 +14,4 @@ link:
 
 Vixel Studio is a local GUI for Unlimited-SVG. It includes a model picker, a session manager with rerun, and live SVG streaming as the model draws.
 
-Drop in an image and hit Start Trace to begin. Runs at over 100 tps on an M1 Max.
+Drop in an image and hit Trace Image to begin. Runs at over 100 tokens/sec on an M1 Max.

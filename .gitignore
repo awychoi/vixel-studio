@@ -17,3 +17,4 @@ node_modules/
 
 # local archive of tests, planning, and review material
 .archive/
+favicon.svg
