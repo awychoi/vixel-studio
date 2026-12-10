@@ -12,7 +12,7 @@ cd "$SCRIPT_DIR"
 
 if [ ! -x ".venv/bin/vixel" ]; then
     echo "error: .venv/bin/vixel is missing or not executable." >&2
-    echo "run: uv sync --extra dev" >&2
+    echo "run: uv sync --extra mlx" >&2
     exit 1
 fi
 

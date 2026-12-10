@@ -36,7 +36,7 @@ runs.
     .venv/bin/python tools/convert_model.py --dtype float16
     .venv/bin/python tools/convert_model.py --dtype float32
 
-Requires the ``mlx`` extra: ``uv sync --extra dev --extra mlx`` (Apple Silicon).
+Requires the ``mlx`` extra: ``uv sync --extra mlx`` (Apple Silicon).
 Nothing is downloaded or imported from the network at module import time and
 ``--dry-run`` performs no network or disk writes.
 """
@@ -96,7 +96,7 @@ IGNORE_COPY = shutil.ignore_patterns(".cache", ".git", "__pycache__")
 
 MLX_INSTALL_HINT = (
     "This step needs the MLX extra (Apple Silicon macOS):\n"
-    "  uv sync --extra dev --extra mlx\n"
+    "  uv sync --extra mlx\n"
     "The conversion runs in this Python environment, so mlx_vlm must be importable here."
 )
 HUB_INSTALL_HINT = (
@@ -158,7 +158,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "Requires the mlx extra: uv sync --extra dev --extra mlx (Apple Silicon).\n"
+            "Requires the mlx extra: uv sync --extra mlx (Apple Silicon).\n"
             "\n"
             "Examples:\n"
             "  .venv/bin/python tools/convert_model.py --dry-run\n"
@@ -291,7 +291,7 @@ def print_plan(args: argparse.Namespace, out: Path, work_dir: Path, manifest: Pa
         "sha256 the largest weight; write the manifest"
     )
     print()
-    print("Requires the mlx extra: uv sync --extra dev --extra mlx")
+    print("Requires the mlx extra: uv sync --extra mlx")
     print("Next after a real run: uv run vixel serve")
 
 
@@ -623,7 +623,7 @@ def write_manifest(
                 "Self-converted from the upstream PyTorch checkpoint. The config model_type "
                 f'patch to "{PATCHED_MODEL_TYPE}", the architectures/auto_map replacement, and '
                 f"the {PATCHED_PROCESSOR_CLASS} processor metadata are compatibility bets; "
-                "verify the conversion with tools/parity.py before trusting it."
+                "verify the conversion against a reference image before trusting it."
             ),
         },
         "model": {
@@ -871,7 +871,7 @@ def main(argv: list[str] | None = None) -> int:
     print()
     print("Next steps:")
     print(f"  VIXEL_MODEL_DIR={out} uv run vixel serve")
-    print("  .venv/bin/python tools/parity.py --record   # after adding fixtures/parity/*.png")
+    print("  uv run vixel doctor                        # confirm the new checkpoint")
     return 0
 
 

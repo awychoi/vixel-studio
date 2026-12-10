@@ -218,7 +218,7 @@ export const fmt = {
 /* Model management helpers                                            */
 /* ------------------------------------------------------------------ */
 
-/** Dtype choices offered by the in-app converter (docs/MODELS-CONTRACT.md). */
+/** Dtype choices offered by the in-app converter. */
 export const MODEL_DTYPES = [
   {
     value: 'bfloat16',

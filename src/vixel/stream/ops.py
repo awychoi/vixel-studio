@@ -1,7 +1,7 @@
 """Op constructors shared by the stream core and the tests.
 
-Ops are plain dicts so they serialize straight into SSE payloads.
-See docs/CONTRACT.md §1 for the DOM mapping.
+Ops are plain dicts so they serialize straight into SSE payloads. The web
+core replays them onto a live ``<svg>``.
 """
 
 from __future__ import annotations

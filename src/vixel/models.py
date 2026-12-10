@@ -6,10 +6,10 @@ Nothing here imports ``mlx``; the HTTP layer and the generation worker own the
 GPU side.
 
 ``ConversionManager`` runs ``tools/convert_model.py`` as a subprocess and turns
-its progress markers into the SSE event stream documented in
-``docs/MODELS-CONTRACT.md``. Only one conversion may run at a time. The runner
-thread is deliberately isolated from the ``vixel-generation`` thread: the
-converter is a separate process, so it never touches the loaded checkpoint.
+its progress markers into the SSE event stream. Only one conversion may run at a
+time. The runner thread is deliberately isolated from the ``vixel-generation``
+thread: the converter is a separate process, so it never touches the loaded
+checkpoint.
 """
 
 from __future__ import annotations
@@ -207,7 +207,7 @@ def _directory_mtime(path: Path) -> float:
 
 @dataclass(frozen=True)
 class ModelInfo:
-    """One local checkpoint, serialized per docs/MODELS-CONTRACT.md."""
+    """One local checkpoint, serialized for the models API."""
 
     id: str
     name: str

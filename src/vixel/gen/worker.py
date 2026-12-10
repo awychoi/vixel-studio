@@ -6,7 +6,7 @@ worker thread that drives a backend. Everything the browser sees flows through
 one ``asyncio.Queue`` per job; the worker thread only ever touches that queue
 through ``loop.call_soon_threadsafe``.
 
-Event cadence (see docs/CONTRACT.md §3/§4):
+Event cadence:
 
 * ``job`` first, then ``state`` transitions as the job progresses
 * ``ops`` batched at ~30 Hz (or every 256 ops) and the matching raw ``code``
@@ -704,7 +704,7 @@ class GeneratorService:
         prefill_emitted = False
         streaming = False
         truncated = False
-        # Degeneration guard state (see docs/CONTRACT.md).  ``attempt`` counts
+        # Degeneration guard state.  ``attempt`` counts
         # real generation passes; a loop-halted first attempt may be retried.
         halted_reason: str | None = None
         attempt = 0

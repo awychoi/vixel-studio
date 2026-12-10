@@ -1,6 +1,6 @@
 /* Vixel Studio — live SVG replay core.
  *
- * Replays the structural op stream from docs/CONTRACT.md §1 onto a real
+ * Replays the structural op stream onto a real
  * <svg> element. The whole module is defensive: the scanner is the sanitizer,
  * but a malformed or truncated op batch must never take the studio down.
  */
@@ -335,7 +335,7 @@ export function createLiveSvg(svgEl) {
 }
 
 /**
- * Convenience for selftest and tooling: reset a canvas, attach the replay
+ * Convenience for replay tooling: reset a canvas, attach the replay
  * engine, apply a full op stream. Returns the live handle.
  */
 export function applyOpsTo(svg, ops) {

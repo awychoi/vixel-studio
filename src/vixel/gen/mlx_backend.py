@@ -68,7 +68,7 @@ _sam_patch_lock = threading.Lock()
 
 _LAYOUT_HINT = (
     "the installed mlx-vlm does not match the Unlimited-SVG checkpoint; "
-    "use mlx-vlm 0.8.x (see docs/MODEL.md) or re-run the vendored checkpoint runner"
+    "use mlx-vlm 0.8.x or re-run the vendored checkpoint runner"
 )
 
 
