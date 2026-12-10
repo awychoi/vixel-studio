@@ -1,6 +1,6 @@
-# Vixel Studio
+![Vixel Studio](docs/assets/vixel-studio-lockup.svg)
 
-Drop an image and watch Baidu's Unlimited-SVG model draw it as an editable SVG, stroke by stroke. It runs locally on your Mac with MLX. No account, no upload, no cloud round trip.
+Drop an image and watch Unlimited-SVG model draw it as an editable SVG, stroke by stroke. It runs locally on the Mac with MLX. Models can be downloaded and converted to MLX within the app.
 
 ![Vixel Studio after tracing a sunset illustration, showing the source image, generation controls, finished SVG, and inspector timeline](docs/assets/studio.jpg)
 
@@ -44,14 +44,13 @@ Set `VIXEL_PORT`, `VIXEL_MODEL_DIR`, or `VIXEL_LIBRARY_DIR` to move the port, ch
 
 Drop, paste, or choose an image: PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC/HEIF, or AVIF. Pick a temperature (0 to 0.3 for charts and diagrams, 0.5 to 0.8 for photos), set a token budget, then trace. Paths appear while the model writes. Finished runs are validated and saved to **Sessions** under `library/`, with SVG and PNG downloads.
 
-Every session keeps the source image, the repaired SVG, the raw token trace, and the run stats. Reopening one restores the canvas and parameters.
+Source image, the repaired SVG, the raw token trace, and the run stats are stored per session, retrievable anytime.
 
 ## Troubleshooting
 
 - `model_unavailable` means MLX or a checkpoint is missing. Run `uv sync --extra mlx`, then `uv run vixel fetch-model`.
 - For a port conflict, pass `--port 8766` or set `VIXEL_PORT`.
 - A run that stops before `</svg>` is kept as partial and stays downloadable. Lower the temperature or raise the token budget for another attempt.
-- Closing the browser does **not** unload the model. The model belongs to the server process in the terminal (or the `run.command` window) and is loaded when that server starts; a browser tab only connects to it. It stays loaded until you Ctrl+C the server or close its terminal window. Closing a tab cancels an in-flight trace (the client aborts the stream), but the model stays ready for the next tab. If you start `uv run vixel` again while a server is already on the port, the CLI reuses that running studio instead of loading a second model; switching checkpoints in **Models** replaces the loaded model while the server continues.
 
 <details>
 <summary>Technical details</summary>
@@ -114,14 +113,6 @@ Switching checkpoints is live. The vision embedding cache is keyed by the prepar
 | `VIXEL_MODEL_DIR` | `models/` | Checkpoint parent directory |
 | `VIXEL_LIBRARY_DIR` | `library/` | Saved sessions |
 | `VIXEL_MAX_UPLOAD_MB` | `30` | Upload cap |
-
-### Limits
-
-- Image in, SVG out. No text prompt, style prompt, or follow-up edits.
-- Localhost only, with no auth. Put an authenticating proxy in front before exposing it.
-- "Valid SVG" means well-formed XML, not a faithful drawing.
-- Dense photos simplify or truncate. Charts, diagrams, icons, and illustrations do better.
-- One job at a time.
 
 </details>
 

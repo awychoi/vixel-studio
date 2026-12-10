@@ -1,6 +1,6 @@
 ---
 treatment: hero
-order: 60
+order: 10
 kicker: Local · Apple MLX · SVG
 banner: docs/assets/studio.jpg
 banner_alt: Vixel Studio after tracing a sunset illustration, with the source image, generation controls, live SVG canvas, and inspector timeline.
@@ -12,6 +12,6 @@ link:
 
 ## What it is
 
-Vixel Studio turns an image into an editable SVG with Baidu's Unlimited-SVG model, running locally on Apple Silicon. Paths and fills appear while the model writes, so a chart or illustration builds itself in place instead of arriving as a finished file.
+Vixel Studio is a local GUI for Unlimited-SVG. It includes a model picker, a session manager with rerun, and live SVG streaming as the model draws.
 
-Each run can be stopped at any token, and every finished session keeps its source image, parameters, token trace, and an SVG or PNG download. The server binds localhost, the weights stay on disk, and nothing leaves the machine.
+Drop in an image and hit Start Trace to begin. Runs at over 100 tps on an M1 Max.
