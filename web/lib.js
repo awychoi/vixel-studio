@@ -561,6 +561,10 @@ export function renderModelList(listEl, payload, options = {}) {
       use.dataset.modelId = id;
       use.dataset.invalid = valid ? 'false' : 'true';
       use.textContent = selecting === id ? 'Loading…' : 'Use';
+      use.setAttribute(
+        'aria-label',
+        selecting === id ? 'Loading model' : `Use ${modelName(model)}`,
+      );
       use.disabled = busy || !valid || selecting !== '';
       use.title = !valid
         ? 'This directory is not a valid model'
@@ -744,6 +748,7 @@ export function canvasFooterText({
   finalSvg = false,
   elements = 0,
   invalid = false,
+  truncated = false,
   hasSource = false,
   viewBox = '',
   sourceState = 'none',
@@ -756,7 +761,7 @@ export function canvasFooterText({
     return [
       `SVG ${size || 'unknown'}`,
       `${fmt.number(elements)} elements`,
-      invalid ? 'invalid SVG' : 'valid SVG',
+      invalid ? 'invalid SVG' : truncated ? 'well-formed XML (partial)' : 'valid SVG',
     ].join(' · ');
   }
   if (sourceState === 'loading') return `${MODEL_CANVAS_LABEL} · preparing source…`;
@@ -767,6 +772,76 @@ export function canvasFooterText({
   }
   if (hasSource) return `${MODEL_CANVAS_LABEL} · ready to trace`;
   return `${MODEL_CANVAS_LABEL} · awaiting input`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Export crop geometry                                                */
+/* ------------------------------------------------------------------ */
+
+export const CROP_MIN_COVERAGE = 0.92;
+export const CROP_PADDING = 0.01;
+
+/**
+ * Decide whether an export should be cropped to its content.
+ *
+ * A canvas is left alone when the content covers at least `minCoverage` of it
+ * in both dimensions. Otherwise the content box is padded by `padding` times
+ * its larger side (the ratio is clamped to 0–25%) and intersected with the
+ * canvas, so the result never extends past the original viewBox.
+ *
+ * @param {{x:number,y:number,width:number,height:number}} box content bounding box
+ * @param {number|{width:number,height:number}} size square side or canvas size
+ * @param {{minCoverage?:number,padding?:number}} [options]
+ * @returns {{x:number,y:number,width:number,height:number}|null}
+ */
+export function cropViewBox(
+  box,
+  size,
+  { minCoverage = CROP_MIN_COVERAGE, padding = CROP_PADDING } = {},
+) {
+  const canvasWidth = finiteNumber(typeof size === 'number' ? size : size && size.width);
+  const canvasHeight = finiteNumber(typeof size === 'number' ? size : size && size.height);
+  const left = finiteNumber(box && box.x);
+  const top = finiteNumber(box && box.y);
+  const boxWidth = finiteNumber(box && box.width);
+  const boxHeight = finiteNumber(box && box.height);
+
+  if (
+    canvasWidth === null ||
+    canvasHeight === null ||
+    canvasWidth <= 0 ||
+    canvasHeight <= 0 ||
+    left === null ||
+    top === null ||
+    boxWidth === null ||
+    boxHeight === null ||
+    boxWidth <= 0 ||
+    boxHeight <= 0
+  ) {
+    return null;
+  }
+
+  const coverage = finiteNumber(minCoverage);
+  const requiredCoverage =
+    coverage === null ? CROP_MIN_COVERAGE : Math.min(1, Math.max(0, coverage));
+  if (
+    boxWidth >= canvasWidth * requiredCoverage &&
+    boxHeight >= canvasHeight * requiredCoverage
+  ) {
+    return null;
+  }
+
+  const padOption = finiteNumber(padding);
+  const padRatio = padOption === null ? CROP_PADDING : Math.min(0.25, Math.max(0, padOption));
+  const pad = padRatio * Math.max(boxWidth, boxHeight);
+
+  const x = Math.max(0, left - pad);
+  const y = Math.max(0, top - pad);
+  const right = Math.min(canvasWidth, left + boxWidth + pad);
+  const bottom = Math.min(canvasHeight, top + boxHeight + pad);
+  if (!(right > x) || !(bottom > y)) return null;
+
+  return { x, y, width: right - x, height: bottom - y };
 }
 
 /* ------------------------------------------------------------------ */
@@ -886,10 +961,11 @@ export function libraryBadge(item) {
   return { text: 'valid', tone: 'valid', title: VALIDITY_HELP };
 }
 
-export function downloadNotice({ truncated = false, format = 'SVG' } = {}) {
+export function downloadNotice({ truncated = false, format = 'SVG', cropped = false } = {}) {
   const kind = String(format || 'SVG').toUpperCase() === 'PNG' ? 'PNG' : 'SVG';
-  if (!truncated) return `${kind} downloaded.`;
-  return `Partial ${kind} downloaded — the model stopped before closing the SVG.`;
+  const label = cropped ? `${kind} (cropped)` : kind;
+  if (!truncated) return `${label} downloaded.`;
+  return `Partial ${label} downloaded — the model stopped before closing the SVG.`;
 }
 
 /** Checkpoint name shown on a library card (falls back for older payloads). */
@@ -906,6 +982,8 @@ export function libraryModelName(item) {
 export function inspectorBackendText({ backend = '', model = null, real = true } = {}) {
   const id = String(backend || '').toLowerCase();
   if (real === false || id.includes('demo') || id.includes('fake')) return 'DEMO ENGINE';
+  if (id.includes('fixture')) return 'UAT RETRY FIXTURE';
+  if (id && id !== 'mlx') return `${id.toUpperCase()} ENGINE`;
   if (!id && !model) return 'backend · —';
   return `MLX · ${modelDtypeLabel(model)}`;
 }
@@ -1069,6 +1147,132 @@ export function nextLibraryCount(current, items, savedId) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Session restore helpers                                             */
+/* ------------------------------------------------------------------ */
+
+const SESSION_PHASE_KEYS = {
+  encoding: 'encode',
+  prefill: 'prefill',
+  streaming: 'stream',
+  validating: 'validate',
+};
+
+function pickNumber(...values) {
+  for (const value of values) {
+    const n = finiteNumber(value);
+    if (n !== null) return n;
+  }
+  return null;
+}
+
+/**
+ * Normalize the technicals saved on a session item for lossless restore.
+ * Only fields the server actually recorded are used; callers pass the parsed
+ * SVG as fallback for older entries that predate nodes/bytes (or that lack a
+ * stats block entirely). Missing TTFT stays null rather than becoming 0.
+ */
+export function sessionStats(item, fallback = {}) {
+  const entry = item && typeof item === 'object' ? item : {};
+  const stats = entry.stats && typeof entry.stats === 'object' ? entry.stats : {};
+  const fb = fallback && typeof fallback === 'object' ? fallback : {};
+  const attempts = pickNumber(stats.attempts, entry.attempts);
+  return {
+    tokens: pickNumber(stats.tokens, entry.tokens) ?? 0,
+    tps: pickNumber(stats.tps) ?? 0,
+    ttft: pickNumber(stats.ttft),
+    bytes: pickNumber(stats.bytes, fb.bytes) ?? 0,
+    elements: pickNumber(stats.nodes, stats.drawable, fb.elements) ?? 0,
+    elapsed: pickNumber(stats.elapsed, entry.duration) ?? 0,
+    attempts: attempts === null ? 1 : Math.max(1, Math.round(attempts)),
+    attemptsDetail: Array.isArray(stats.attempts_detail)
+      ? stats.attempts_detail
+      : Array.isArray(entry.attempts_detail)
+        ? entry.attempts_detail
+        : null,
+  };
+}
+
+/**
+ * Map saved phase seconds onto the four timeline rows. Returns null when the
+ * session has no phases block; individual missing phases stay null so the UI
+ * can show "—" instead of inventing a duration.
+ */
+export function sessionPhases(stats) {
+  if (!stats || typeof stats !== 'object') return null;
+  const phases = stats.phases;
+  if (!phases || typeof phases !== 'object' || Array.isArray(phases)) return null;
+  const out = {};
+  for (const [phase, key] of Object.entries(SESSION_PHASE_KEYS)) {
+    const value = finiteNumber(phases[key]);
+    out[phase] = value === null || value < 0 ? null : value;
+  }
+  return out;
+}
+
+/** Read-only params line: "temp 0.20 · max 20,000 · seed — · 2 attempts". */
+export function formatSessionParams(params, attempts = 1, attemptsDetail = null) {
+  const source = params && typeof params === 'object' ? params : {};
+  const temperature = finiteNumber(source.temperature);
+  const maxTokens = finiteNumber(source.max_tokens);
+  const seed = finiteNumber(source.seed);
+  const rawAttempts = finiteNumber(attempts);
+  const count = rawAttempts === null ? 1 : Math.max(1, Math.round(rawAttempts));
+  const detail = Array.isArray(attemptsDetail) ? attemptsDetail : [];
+  const temperatures = detail
+    .map((entry) =>
+      entry && typeof entry === 'object' ? finiteNumber(entry.temperature) : null,
+    )
+    .filter((value) => value !== null);
+  const parts = [];
+  if (count > 1) {
+    if (temperatures.length >= 2) {
+      parts.push(`attempts ${temperatures.map((value) => value.toFixed(2)).join(' → ')}`);
+      parts.push(`attempt ${fmt.number(count)} of ${fmt.number(count)}`);
+    } else {
+      parts.push(`${fmt.number(count)} attempts — retry details not recorded`);
+    }
+  } else {
+    parts.push(`temp ${temperature === null ? '—' : temperature.toFixed(2)}`);
+  }
+  parts.push(`max ${maxTokens === null ? '—' : fmt.number(maxTokens)}`);
+  parts.push(`seed ${seed === null ? '—' : fmt.number(seed)}`);
+  if (count === 1) parts.push('1 attempt');
+  return parts.join(' · ');
+}
+
+/** Session-only params line; empty for a live/unsaved trace. */
+export function sessionMetaLine(item) {
+  if (!item || typeof item !== 'object') return '';
+  const id = item.id;
+  if (id === undefined || id === null || id === '') return '';
+  const stats = sessionStats(item);
+  const detail =
+    stats.attemptsDetail ||
+    (item.stats && item.stats.attempts_detail) ||
+    item.attempts_detail ||
+    null;
+  return formatSessionParams(item.params, stats.attempts, detail);
+}
+
+/** Compact session-card telemetry: "2,534 tok · 141 tok/s · 23.4 s". */
+export function sessionCardMeta(item) {
+  const stats = sessionStats(item);
+  const tps =
+    stats.tps > 0
+      ? stats.tps < 10
+        ? stats.tps.toFixed(1)
+        : fmt.number(Math.round(stats.tps))
+      : '—';
+  const duration =
+    stats.elapsed > 0
+      ? stats.elapsed < 60
+        ? `${stats.elapsed.toFixed(1)} s`
+        : fmt.duration(stats.elapsed)
+      : '—';
+  return `${fmt.number(stats.tokens)} tok · ${tps} tok/s · ${duration}`;
+}
+
+/* ------------------------------------------------------------------ */
 /* Saved-trace copy                                                    */
 /* ------------------------------------------------------------------ */
 
@@ -1107,14 +1311,14 @@ export function libraryTraceLabel(item, now = Date.now()) {
   return `${whenPhrase} trace${label}, ${tokens}`;
 }
 
-/** Accessible name for the Library card's open/load button. */
+/** Accessible name for the saved-session card's restore button. */
 export function libraryOpenLabel(item, now = Date.now()) {
-  return `Load ${libraryTraceLabel(item, now)}`;
+  return `Restore session ${libraryTraceLabel(item, now)}`;
 }
 
-/** Accessible name for the Library card's delete button. */
+/** Accessible name for the saved-session card's delete button. */
 export function libraryDeleteLabel(item, now = Date.now()) {
-  return `Delete ${libraryTraceLabel(item, now)}`;
+  return `Delete session ${libraryTraceLabel(item, now)}`;
 }
 
 /** Delete-confirmation copy naming the trace by time and token budget. */
@@ -1128,7 +1332,7 @@ export function deleteTraceCopy(item, now = Date.now()) {
     item && typeof item.title === 'string' && item.title.trim() ? item.title.trim() : '';
   const label = title ? ` “${title}”` : '';
   const whenPhrase = when === 'just now' ? 'just-saved' : when;
-  return `This deletes the ${whenPhrase} trace${label} (${tokens}) and its source image from the local library. It cannot be undone.`;
+  return `This deletes the ${whenPhrase} trace${label} (${tokens}) and its source image from the local session history. It cannot be undone.`;
 }
 
 /**
@@ -1208,6 +1412,9 @@ export default {
   canvasFooterText,
   traceAvailability,
   statusView,
+  CROP_MIN_COVERAGE,
+  CROP_PADDING,
+  cropViewBox,
   TRUNCATION_NOTE,
   VALIDITY_HELP,
   TRUNCATION_WARNING,
@@ -1228,6 +1435,11 @@ export default {
   conversionPanelView,
   cleanupView,
   nextLibraryCount,
+  sessionStats,
+  sessionPhases,
+  formatSessionParams,
+  sessionMetaLine,
+  sessionCardMeta,
   formatRelativeTime,
   libraryTraceLabel,
   libraryOpenLabel,

@@ -24,6 +24,13 @@ import re
 from dataclasses import dataclass
 
 from . import ops as op
+from .loops import (
+    DEFAULT_MAX_UNIT,
+    DEFAULT_MIN_REPEATS,
+    TAIL_CHARS,
+    describe_cycle,
+    find_tail_cycle,
+)
 from .ops import Op
 from .paths import (
     path_prefix_info,
@@ -190,6 +197,16 @@ _QUOTES = "\"'"
 _MAX_ATTRS_PER_TAG = 256
 _MAX_WARNINGS = 100
 
+#: Inspect the growth tail every N characters.  The check itself is cheap
+#: (bounded by TAIL_CHARS), and a few-token lag is irrelevant for a loop.
+_LOOP_CHECK_STEP = 128
+
+#: A single path/points value past this many coordinate sets is not paint: it
+#: is a runaway attribute, so stop updating that element and warn.  Zero
+#: disables the cap (the scanner stays a general parser; the worker sets the
+#: product policy from Settings.max_path_points).
+_DEFAULT_MAX_POINTS_PER_PATH = 0
+
 
 @dataclass
 class _Frame:
@@ -202,6 +219,7 @@ class _Frame:
     last_segments: int = 0
     check_len: int = 0
     next_check: int = 8
+    point_capped: bool = False
 
 
 class SvgScanner:
@@ -212,13 +230,25 @@ class SvgScanner:
     the number of emitted element nodes (including the root).
     """
 
-    def __init__(self, *, max_nodes: int = 12000, max_bytes: int = 2_000_000) -> None:
+    def __init__(
+        self,
+        *,
+        max_nodes: int = 12000,
+        max_bytes: int = 2_000_000,
+        max_points_per_path: int = _DEFAULT_MAX_POINTS_PER_PATH,
+        loop_repeats: int = DEFAULT_MIN_REPEATS,
+        loop_max_unit: int = DEFAULT_MAX_UNIT,
+    ) -> None:
         self.max_nodes = max(0, int(max_nodes))
         self.max_bytes = max(0, int(max_bytes))
+        self.max_points_per_path = max(0, int(max_points_per_path))
+        self.loop_repeats = max(2, int(loop_repeats))
+        self.loop_max_unit = max(1, int(loop_max_unit))
         self._node_count = 0
         self._bytes_seen = 0
         self._warnings: list[str] = []
         self._warning_set: set[str] = set()
+        self._halt_reason: str | None = None
         self._out: list[Op] = []
 
         self._frames: list[_Frame] = []
@@ -270,6 +300,15 @@ class SvgScanner:
     def warnings(self) -> list[str]:
         """Deduplicated, human-readable warnings accumulated so far."""
         return list(self._warnings)
+
+    @property
+    def halt_reason(self) -> str | None:
+        """Why the stream stopped being paint, if a degenerate tail was seen.
+
+        The scanner never stops on its own for this: the worker decides whether
+        to stop generation, retry, or keep going.  ``None`` means healthy.
+        """
+        return self._halt_reason
 
     def feed(self, text: str) -> list[Op]:
         """Consume a chunk of text and return the ops produced by this chunk."""
@@ -804,7 +843,9 @@ class SvgScanner:
         if expected is None or self._attr_name.lower() != expected:
             return
         length = len(self._attr_value)
-        if length < frame.next_check:
+        if length % _LOOP_CHECK_STEP == 0 and self._halt_reason is None:
+            self._check_growth_tail()
+        if frame.point_capped or length < frame.next_check:
             return
         frame.check_len = length
         # Re-parsing the whole prefix is O(n); make the check interval grow
@@ -813,12 +854,33 @@ class SvgScanner:
         frame.partial_value = decode_entities("".join(self._attr_value))
         self._maybe_grow(frame, frame.partial_value, force=False)
 
+    def _check_growth_tail(self) -> None:
+        """Record a halt reason when the active attribute has a repeated tail."""
+        frame = self._active_growth
+        if frame is None or self._halt_reason is not None:
+            return
+        tail = "".join(self._attr_value[-TAIL_CHARS:])
+        hit = find_tail_cycle(
+            tail, max_unit=self.loop_max_unit, min_repeats=self.loop_repeats
+        )
+        if hit is not None:
+            self._halt_reason = describe_cycle(hit)
+
     def _maybe_grow(self, frame: _Frame, decoded_value: str, *, force: bool) -> None:
         name = frame.name.lower()
         if name == "path":
             prefix, segments, _complete = path_prefix_info(decoded_value)
         else:
             prefix, segments, _complete = points_prefix_info(decoded_value)
+        if self.max_points_per_path and segments > self.max_points_per_path:
+            if not frame.point_capped:
+                frame.point_capped = True
+                kind = "path" if name == "path" else "points value"
+                self._warn(
+                    f"a single {kind} exceeded {self.max_points_per_path:,} points; "
+                    "stopped growing it"
+                )
+            return
         if not prefix or prefix == frame.last_grow:
             return
         if not prefix.startswith(frame.last_grow):

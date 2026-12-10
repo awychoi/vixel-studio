@@ -145,21 +145,53 @@ VIXEL_MODEL_DIR=models/Unlimited-SVG-bf16 uv run vixel serve
    **model input**; the SVG the model emits is 1024² (see [Model facts](#model-facts-and-license)).
    Transparent inputs therefore produce exports with an opaque white background, and the UI
    says so beside the source.
-3. Pick a temperature. Charts and diagrams work best near greedy (`0`–`0.3`); photos
-   often need `0.5`–`0.8` to break repetition loops. Max tokens offers presets from 1,000
-   to 30,000 (including 1,000, 1,500, 2,000, 2,500, and 6,000) plus a **Custom** value
-   clamped to 256–30,000; the studio's default request cap is 20,000
-   (`Settings.max_tokens`). The budget is a ceiling, not a target — EOS can finish much
-   earlier. Short trial runs (1,000–2,500 tokens) are a cheap way to check composition
+3. Pick a temperature. The hint recommends `0`–`0.3` for charts and diagrams and
+   `0.5`–`0.8` for photos; it is neutral at the default and turns amber below `0.20`.
+   Max tokens
+   offers presets from 1,000 to 30,000 (including 1,000, 1,500, 2,000, 2,500, and 6,000)
+   plus a **Custom** value clamped to 256–30,000; the studio's default request cap is
+   20,000 (`Settings.max_tokens`). The budget is a ceiling, not a target — EOS can finish
+   much earlier. Short trial runs (1,000–2,500 tokens) are a cheap way to check composition
    before spending a full budget.
 4. Watch the SVG stream in; when it finishes the studio repairs and validates it, then
-   offers **Download SVG**, **Download PNG**, and **Copy SVG**. "Valid SVG" means
-   well-formed XML, not that the drawing faithfully matches the source. If generation
-   stopped before `</svg>`, the partial output is kept, marked TRUNCATED/PARTIAL, and
-   stays downloadable. Cancel any time.
-5. Past jobs appear in the library strip and can be reopened or deleted. Each job stores
-   `svg.svg`, `source.png`, `meta.json` (including `model` and `truncated`), and
-   `trace.jsonl` under `library/<id>/`.
+   offers **Download SVG**, **Download PNG**, and **Copy SVG**. The stage footer's
+   persistent **Crop** toggle (default on) trims empty letterbox margins from both
+   downloads when the drawing covers less than 92% of the canvas; the stored SVG and the
+   live canvas are unchanged, and **Copy** honours the same Crop setting. "Valid SVG" means
+   well-formed XML, not that the drawing faithfully matches the source; truncated output
+   reads "well-formed XML (partial)" and the stage header says **Partial**. If generation
+   stopped before `</svg>`, the partial output is kept and stays downloadable. Cancelling
+   keeps an in-memory **draft** you can download or copy (labelled draft; it is not saved as
+   a session, so it disappears on reload).
+5. Every finished run is saved as a **session** in **Sessions** (the `library/` directory).
+   Opening a session restores the canvas, the source image, and the technicals — model,
+   parameters, tokens, tok/s, TTFT, timeline phases, and warnings — plus the raw model token
+   stream via the **SVG / Trace** tabs in the source pane. The Trace view wraps long lines
+   and offers **Jump to end**; the Inspector uses the final SVG's byte/element counts (the
+   Trace header keeps the raw stream size). Restoring applies the session's requested
+   temperature / max tokens / seed to the Generation controls with a "used for the next
+   trace" note. At phone widths Sessions is a labelled modal sheet. Restoring never removes
+   the saved copy; delete explicitly from the session list. Each session stores `svg.svg`,
+   `source.png`, `meta.json` (`model`, `params`, `stats`, `warnings`, `truncated`, `attempts`,
+   `attempts_detail`), and `trace.jsonl` under `library/<id>/`.
+
+**Loops are caught automatically.** While a `path`'s `d` or a `polyline`/`polygon`'s `points`
+grows, the studio watches for a short cycle repeated eight or more times. A detected loop stops
+generation early and repairs the partial document. When no retry follows, that partial is kept
+as TRUNCATED with a warning naming the repeated fragment and token count. A single growth
+element also stops updating after 1,500 points, and a run that opens no new element for 1,500
+tokens gets a stall warning.
+
+For real jobs whose requested temperature is below the retry temperature
+(`loop_retry_temperature`, default `0.6`), a detected loop is retried once at that temperature
+(the `retry` event), because the cached vision embedding makes the restart decode-only. Demo
+replays are never retried, and a retry that loops again is kept as truncated. A retried
+session records `attempts_detail` — one effective temperature per attempt, plus the reason,
+halted token count and elapsed time — while `params` stays what you requested. The Inspector
+shows both temperatures and "attempt N of N"; a legacy session saved without that detail
+says "retry details not recorded" rather than assuming `0.6`. `retry_loops`
+(default `true`) enables the retry; `loop_retry_temperature` (default `0.6`) sets both the
+threshold and the restart temperature. Neither needs an environment variable.
 
 The prompt is fixed (`<image> SVG:`); there is no text conditioning. One job runs at a
 time so the GPU is never split. The first token can take several seconds while the vision
@@ -192,18 +224,23 @@ job-creation round-trip.
 | `POST` | `/api/jobs` | **SSE stream**; multipart `image` file + `temperature`, `max_tokens`, `seed`, `demo` |
 | `POST` | `/api/jobs/{id}/cancel` | `{ok}` or 404 |
 | `GET` | `/api/jobs/{id}` | Job snapshot or 404 |
-| `GET` | `/api/library` | `{items:[{id,created,backend,model,truncated,tokens,valid,source,svg,duration}]}` |
+| `GET` | `/api/library` | `{items:[…]}`; each item is the full saved session (`model`, `params`, `stats` including `phases`/`attempts`/`attempts_detail`, `warnings`, `valid`, `truncated`, `tokens`, `duration`, `has_trace`, `url_svg`, `url_source`, `url_trace`) |
 | `GET` | `/api/library/{id}/svg` | `image/svg+xml` |
 | `GET` | `/api/library/{id}/source` | `image/png` |
+| `GET` | `/api/library/{id}/trace` | `{ok,tokens,bytes,text,capped,truncated,attempt,attempts}` — raw model token stream for the saved final attempt; `capped`/`truncated` mean only the 2,000,000-char tail is returned |
 | `DELETE` | `/api/library/{id}` | `{ok}` |
 
 Errors: busy → `409 {"code":"busy"}`; model not ready outside demo → `503
-{"code":"model_unavailable"}`. `/api/preview` reuses the upload errors: `400
+{"code":"model_unavailable"}`. Under the demo engine, an upload POST returns a dedicated
+`503` explaining that demo mode is replay-only and to use the **Demo** button or start a
+local checkpoint. `/api/preview` reuses the upload errors: `400
 invalid_image`, `413 image_too_large`, `415 unsupported_format`; it never starts a job.
-Event types are `job`, `state`, `ops`, `progress`, `warning`, `code`, `done`, `error`, and
-`cancelled`; `job` and `done` carry `model` (`name`, `dtype`, `bits`, `path`), and `done`
-also carries `truncated`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the envelope
-and op vocabulary.
+Event types are `job`, `state`, `ops`, `progress`, `warning`, `code`, `retry`, `done`,
+`error`, and `cancelled`; `job` and `done` carry `model` (`name`, `dtype`, `bits`, `path`),
+and `done` also carries `truncated` and `stats.attempts`/`stats.attempts_detail`. `retry`
+carries `attempt`, `temperature`, and `reason`, and precedes the restarted attempt's
+`root`/`ops`. See
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the envelope and op vocabulary.
 
 ```bash
 curl -N http://127.0.0.1:8765/api/jobs \
@@ -235,12 +272,14 @@ More: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · model/preprocessing detail
 | **Port already in use** | `uv run vixel serve --port 8766`, or set `VIXEL_PORT=8766`. `run.command` uses the same variable. If another Vixel is already on the port, the CLI offers to open it instead. |
 | **Slow first token** | Expected: 1024 vision tokens take ~3–4 s to encode before the first text token, plus model load. Subsequent tokens stream at roughly 160 tok/s decode on this M1 Max/8-bit build (measured). The UI shows `encoding`/`prefill` phases. |
 | **Vision tokens != 1024** | The backend records a warning and `tools/parity.py` prints the observed count. The conversion or preprocessing does not match the expected vision prefix. Re-run parity, inspect the conversion/config, and do not trust that output. |
-| **Loops or repetition** | Raise temperature for photos (0.5–0.8); keep charts near 0–0.3. Lower `max_tokens` if a run is going in circles and cancel it. |
+| **Loops or repetition** | Detected automatically: a short cycle repeated 8+ times in a growth element's `d`/`points` stops the run, and a real job below the retry temperature (default 0.6) is retried once at that temperature. If the retry also loops, the result is kept as TRUNCATED. Raise temperature for photos (0.5–0.8), keep charts near 0–0.3, and cancel a run that is still circling. |
 | **Truncated or partial SVG** | Truncation is not a validation failure: the partial document is auto-closed, kept, marked TRUNCATED/PARTIAL, and stays downloadable. It means the model stopped before `</svg>` — often the 30,000-token ceiling or a repetition loop. Try a lower temperature, a larger max-token budget, or a simpler image. If `valid=false` instead, the XML or geometry itself failed validation. |
 | **Transparent input exports white** | By design: alpha is flattened onto white before tracing, so the model sees a normal RGB canvas and every export has an opaque white background. The UI shows a note when the source has transparency; there is no transparent export. |
 | **Disk filling after a cancelled conversion** | The app removes partial output and the working copy automatically on cancel/error and at the next start; use **Models → Leftovers → Clean up** (optionally including the cached ~6.7 GB download) if anything remains. |
 | **HEIC/HEIF/AVIF upload rejected** | These formats ship with the app (`pillow-heif` is a core dependency) and are supported end-to-end: `/api/preview` decodes them server-side because Chromium cannot, and the trace path uses the same decoder. If one is rejected, re-run `uv sync --extra dev`, check the file is not truncated or over the upload cap, and convert to PNG/JPEG as a fallback. |
 | **Busy (409)** | One job at a time by design. Wait for the current job to finish or cancel it. |
+| **Where did my last drawing go?** | Every finished run is kept as a session. Open **Sessions** in the top bar, pick the run, and the canvas plus its technicals come back (including the raw token trace). Sessions live under `library/<id>/` and survive restarts; a new run never overwrites them. |
+| **Demo mode won't trace my upload** | By design: the demo engine replays one recorded trace, so tracing an upload would fabricate fidelity. Use the **Demo** button, or run `uv run vixel serve` with a local checkpoint. The UI says so beside the disabled Trace button. |
 
 ## Model facts and license
 
@@ -315,8 +354,10 @@ are intentionally respected, so model tooling and docs live under `tools/` and `
 - **Local only by default.** The server binds localhost and has no auth. Do not expose it
   to an untrusted network without putting an authenticating proxy in front.
 - **~160 tok/s measured decode (8-bit, M1 Max).** A 20k-token SVG is on the order of two minutes, not instant.
-- **No agent/repair loop.** The model gets one attempt; the studio repairs syntax, reports
-  XML validity and truncation, but it does not re-prompt or iteratively improve the drawing.
+- **No agent/repair loop.** Apart from the single automatic retry on a detected repetition
+  loop, the model gets one attempt; that retry restarts the same prompt at the retry
+  temperature (default `0.6`) and does not critique or repair the drawing. The studio repairs
+  syntax, reports XML validity and truncation, but it does not iteratively improve the output.
 - **"Valid SVG" is not a fidelity score.** It means well-formed XML. The model can omit a
   diagram card or connector, distort a boat's sail or a figure's head, or turn a middle dot
   into a hyphen without failing validation. Those are model limitations, not exporter bugs.

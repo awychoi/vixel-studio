@@ -48,6 +48,9 @@ MAX_SNAPSHOTS = 20
 ERROR_MESSAGE_LIMIT = 400
 STOP_JOIN_TIMEOUT = 3.0
 MAX_USER_WARNINGS = 5
+#: Warn once when no new element has been opened for this many tokens.  This is
+#: weaker evidence than the scanner's repetition guard, so it only warns.
+STALL_TOKEN_WARNING = 1500
 TRUNCATION_WARNING = (
     "Output ended before </svg>; the partial SVG was closed automatically."
 )
@@ -673,26 +676,50 @@ class GeneratorService:
         started = time.monotonic()
         gen_started = started
 
-        scanner = SvgScanner()
+        scanner = SvgScanner(max_points_per_path=self.settings.max_path_points)
         deltas: list[str] = []
         warnings: list[str] = []
         seen_warnings: set[str] = set()
+        reserved_warnings: set[str] = set()
         truncation_details: list[str] = []
         pending_ops: list[dict[str, Any]] = []
         pending_code: list[str] = []
         tokens = 0
         raw_bytes = 0
         first_chunk_at: float | None = None
+        # Phase boundaries for ``stats["phases"]``. ``None`` means the phase
+        # never started (yet); the dict is rebuilt in build_stats() so a
+        # cancelled or failed run reports exactly what happened.
+        prefill_at: float | None = None
+        validating_at: float | None = None
         last_flush = started
         last_progress = started
         cancelled = False
         prefill_emitted = False
         streaming = False
         truncated = False
+        # Degeneration guard state (see docs/CONTRACT.md).  ``attempt`` counts
+        # real generation passes; a loop-halted first attempt may be retried.
+        halted_reason: str | None = None
+        attempt = 0
+        attempts_detail: list[dict[str, Any]] = []
+        attempt_started: float | None = None
+        retry_seconds = 0.0
+        current_temperature = float(params.temperature)
+        last_node_count = 0
+        tokens_at_node_change = 0
+        stall_warned = False
         model_metadata = _model_metadata(backend)
 
-        def add_warning(message: str, *, force: bool = False) -> None:
-            """Record one user-facing warning, deduped and capped."""
+        def add_warning(
+            message: str, *, force: bool = False, reserve: bool = False
+        ) -> None:
+            """Record one user-facing warning, deduped and capped.
+
+            ``reserve`` protects provenance the user must not lose (the loop
+            warning and the retry explanation) from the cap: a later forced
+            warning evicts a non-reserved entry first.
+            """
             text = " ".join(str(message).split())
             if not text or text in seen_warnings:
                 return
@@ -702,13 +729,25 @@ class GeneratorService:
                         "job %s: warning cap reached; suppressed %r", handle.id, text
                     )
                     return
-                # Truncation is the actionable warning; make room for it.
-                removed = warnings.pop()
+                # Truncation is the actionable warning; make room for it, but
+                # never evict reserved provenance if anything else is present.
+                index = next(
+                    (
+                        position
+                        for position, item in enumerate(warnings)
+                        if item not in reserved_warnings
+                    ),
+                    len(warnings) - 1,
+                )
+                removed = warnings.pop(index)
                 seen_warnings.discard(removed)
+                reserved_warnings.discard(removed)
                 logger.debug(
-                    "job %s: dropped %r to keep the truncation warning", handle.id, removed
+                    "job %s: dropped %r to keep %r", handle.id, removed, text
                 )
             seen_warnings.add(text)
+            if reserve:
+                reserved_warnings.add(text)
             warnings.append(text)
             sink.emit("warning", message=text)
 
@@ -764,6 +803,25 @@ class GeneratorService:
                 return 0.0
             return round(tokens / max(now - first_chunk_at, 1e-9), 2)
 
+        def build_phases(now: float) -> dict[str, float]:
+            """Per-phase wall-clock seconds recorded for the final attempt.
+
+            A phase is only reported when both of its boundaries happened:
+            encode ends at the prefill marker, prefill ends at the first text
+            chunk, stream ends when validation starts, and validation ends at
+            the terminal (done/error) snapshot.
+            """
+            phases: dict[str, float] = {}
+            if prefill_at is not None:
+                phases["encode"] = round(max(prefill_at - gen_started, 0.0), 3)
+            if prefill_at is not None and first_chunk_at is not None:
+                phases["prefill"] = round(max(first_chunk_at - prefill_at, 0.0), 3)
+            if first_chunk_at is not None and validating_at is not None:
+                phases["stream"] = round(max(validating_at - first_chunk_at, 0.0), 3)
+            if validating_at is not None:
+                phases["validate"] = round(max(now - validating_at, 0.0), 3)
+            return phases
+
         def build_stats(drawable: int = 0) -> dict[str, Any]:
             now = time.monotonic()
             elapsed = max(now - started, 1e-9)
@@ -776,6 +834,10 @@ class GeneratorService:
                 "bytes": raw_bytes,
                 "drawable": drawable,
                 "truncated": truncated,
+                "attempts": attempt or 1,
+                "attempts_detail": list(attempts_detail),
+                "retry_seconds": round(retry_seconds, 3),
+                "phases": build_phases(now),
             }
 
         def enter_state(state: str) -> None:
@@ -798,80 +860,209 @@ class GeneratorService:
             last_flush = gen_started
             last_progress = gen_started
 
-            iterator = backend.generate(image, params, handle.cancel_event)
-            try:
-                for chunk in iterator:
-                    now = time.monotonic()
-                    if handle.cancel_event.is_set():
-                        cancelled = True
-                        break
+            # A degenerating first attempt is retried once at a higher
+            # temperature.  Real generation only: a demo trace is fixed, so a
+            # replay would loop identically.
+            retry_temperature = self.settings.loop_retry_temperature
+            max_attempts = 1
+            if (
+                not demo
+                and self.settings.retry_loops
+                and params.temperature < retry_temperature
+            ):
+                max_attempts = 2
 
-                    meta = getattr(chunk, "meta", None)
-                    if not isinstance(meta, dict):
-                        meta = {}
-                    # Backends may attach diagnostics/warnings to any chunk.
-                    note_warnings(meta.get("warnings"))
+            while True:
+                attempt += 1
+                attempt_started = time.monotonic()
+                current_params = replace(params, temperature=current_temperature)
+                iterator = backend.generate(image, current_params, handle.cancel_event)
+                try:
+                    for chunk in iterator:
+                        now = time.monotonic()
+                        if handle.cancel_event.is_set():
+                            cancelled = True
+                            break
 
-                    text = getattr(chunk, "text", "") or ""
-                    if not isinstance(text, str):
-                        text = str(text)
-                    chunk_tokens = max(0, int(getattr(chunk, "tokens", 1) or 0))
+                        meta = getattr(chunk, "meta", None)
+                        if not isinstance(meta, dict):
+                            meta = {}
+                        # Backends may attach diagnostics/warnings to any chunk.
+                        note_warnings(meta.get("warnings"))
 
-                    if meta.get("phase") == "prefill" and not text and chunk_tokens == 0:
-                        # Zero-token phase marker: the vision encode is done and
-                        # the language-model prefill starts now.
-                        if not prefill_emitted and not streaming:
+                        text = getattr(chunk, "text", "") or ""
+                        if not isinstance(text, str):
+                            text = str(text)
+                        chunk_tokens = max(0, int(getattr(chunk, "tokens", 1) or 0))
+
+                        if meta.get("phase") == "prefill" and not text and chunk_tokens == 0:
+                            # Zero-token phase marker: the vision encode is done and
+                            # the language-model prefill starts now.
+                            if prefill_at is None:
+                                prefill_at = now
+                            if not prefill_emitted and not streaming:
+                                prefill_emitted = True
+                                enter_state(JobState.PREFILL.value)
+                            continue
+
+                        if not prefill_emitted:
                             prefill_emitted = True
                             enter_state(JobState.PREFILL.value)
-                        continue
+                        if not streaming:
+                            streaming = True
+                            enter_state(JobState.STREAMING.value)
+                        if prefill_at is None:
+                            # A backend that never sent the zero-token marker:
+                            # treat the first chunk as the end of encoding.
+                            prefill_at = now
+                        if first_chunk_at is None:
+                            first_chunk_at = now
 
-                    if not prefill_emitted:
-                        prefill_emitted = True
-                        enter_state(JobState.PREFILL.value)
-                    if not streaming:
-                        streaming = True
-                        enter_state(JobState.STREAMING.value)
-                    if first_chunk_at is None:
-                        first_chunk_at = now
+                        if text:
+                            deltas.append(text)
+                            pending_code.append(text)
+                            raw_bytes += len(text.encode("utf-8"))
+                            ops = scanner.feed(text)
+                            if ops:
+                                pending_ops.extend(ops)
+                            note_warnings(scanner.warnings, evidence=True)
+                        tokens += chunk_tokens
 
-                    if text:
-                        deltas.append(text)
-                        pending_code.append(text)
-                        raw_bytes += len(text.encode("utf-8"))
-                        ops = scanner.feed(text)
-                        if ops:
-                            pending_ops.extend(ops)
-                        note_warnings(scanner.warnings, evidence=True)
-                    tokens += chunk_tokens
+                        # A stall is weaker evidence than a detected loop: only
+                        # warn, because a dense legitimate path can grow for a long
+                        # time without opening a new element.
+                        if scanner.node_count != last_node_count:
+                            last_node_count = scanner.node_count
+                            tokens_at_node_change = tokens
+                            stall_warned = False
+                        elif (
+                            not stall_warned
+                            and tokens - tokens_at_node_change >= STALL_TOKEN_WARNING
+                        ):
+                            stall_warned = True
+                            add_warning(
+                                f"No new element for {STALL_TOKEN_WARNING:,} tokens; "
+                                "the model may be repeating itself.",
+                                force=True,
+                            )
 
-                    if len(pending_ops) >= FLUSH_OPS or (now - last_flush) >= FLUSH_INTERVAL:
-                        flush()
-                    if now - last_progress >= PROGRESS_INTERVAL:
-                        sink.emit(
-                            "progress",
-                            tokens=tokens,
-                            tps=decode_tps(now),
-                            nodes=scanner.node_count,
-                            bytes=raw_bytes,
-                            elapsed=round(now - started, 3),
-                        )
-                        last_progress = now
-            finally:
-                close = getattr(iterator, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except Exception:  # noqa: BLE001 - generation result already reported
-                        logger.debug("error closing backend stream", exc_info=True)
+                        if scanner.halt_reason is not None:
+                            halted_reason = scanner.halt_reason
+                            break
 
-            if handle.cancel_event.is_set():
-                cancelled = True
+                        if len(pending_ops) >= FLUSH_OPS or (now - last_flush) >= FLUSH_INTERVAL:
+                            flush()
+                        if now - last_progress >= PROGRESS_INTERVAL:
+                            sink.emit(
+                                "progress",
+                                tokens=tokens,
+                                tps=decode_tps(now),
+                                nodes=scanner.node_count,
+                                bytes=raw_bytes,
+                                elapsed=round(now - started, 3),
+                            )
+                            last_progress = now
+                finally:
+                    close = getattr(iterator, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:  # noqa: BLE001 - generation result already reported
+                            logger.debug("error closing backend stream", exc_info=True)
+
+                if handle.cancel_event.is_set():
+                    cancelled = True
+
+                if cancelled:
+                    break
+
+                if halted_reason is not None and attempt < max_attempts:
+                    # Order matters: drop ops buffered from the degenerate
+                    # attempt, clear the client's canvas, then restart.  Ops
+                    # already flushed arrive before ``retry`` and are cleared
+                    # there too.
+                    pending_ops.clear()
+                    pending_code.clear()
+                    now = time.monotonic()
+                    attempt_elapsed = (
+                        round(now - attempt_started, 3)
+                        if attempt_started is not None
+                        else 0.0
+                    )
+                    attempts_detail.append(
+                        {
+                            "n": attempt,
+                            "temperature": round(current_temperature, 3),
+                            "reason": "repetition_loop",
+                            "detail": halted_reason,
+                            "halted_tokens": tokens,
+                            "elapsed": attempt_elapsed,
+                        }
+                    )
+                    retry_seconds += attempt_elapsed
+                    add_warning(
+                        f"Repetition loop detected ({halted_reason}); retrying "
+                        f"at temperature {retry_temperature:.2f}.",
+                        force=True,
+                        reserve=True,
+                    )
+                    sink.emit(
+                        "retry",
+                        attempt=attempt + 1,
+                        temperature=retry_temperature,
+                        reason="repetition_loop",
+                    )
+                    current_temperature = float(retry_temperature)
+                    scanner = SvgScanner(
+                        max_points_per_path=self.settings.max_path_points
+                    )
+                    deltas.clear()
+                    tokens = 0
+                    raw_bytes = 0
+                    first_chunk_at = None
+                    # Phase marks describe the final attempt, like tokens/tps:
+                    # drop the degenerate attempt's timings entirely.
+                    prefill_at = None
+                    validating_at = None
+                    truncated = False
+                    halted_reason = None
+                    truncation_details.clear()
+                    last_node_count = 0
+                    tokens_at_node_change = 0
+                    stall_warned = False
+                    gen_started = time.monotonic()
+                    continue
+
+                break
+
+            if attempt_started is not None:
+                attempts_detail.append(
+                    {
+                        "n": attempt,
+                        "temperature": round(current_temperature, 3),
+                        "reason": "repetition_loop" if halted_reason else None,
+                        "detail": halted_reason,
+                        "halted_tokens": tokens if halted_reason else None,
+                        "elapsed": round(time.monotonic() - attempt_started, 3),
+                    }
+                )
+
+            if halted_reason is not None and not cancelled:
+                truncated = True
+                add_warning(
+                    f"Repetition loop: {halted_reason}; stopped after "
+                    f"{tokens:,} tokens.",
+                    force=True,
+                    reserve=True,
+                )
 
             if not cancelled and not prefill_emitted:
                 # A backend that never yielded anything still gets a prefill
                 # phase, so the timeline never jumps straight from encoding to
                 # validating.
                 prefill_emitted = True
+                if prefill_at is None:
+                    prefill_at = time.monotonic()
                 enter_state(JobState.PREFILL.value)
 
             finish_ops = scanner.finish()
@@ -881,17 +1072,14 @@ class GeneratorService:
             flush()
 
             if cancelled:
-                elapsed = round(time.monotonic() - started, 3)
+                # build_stats() so cancellation reports attempts and whatever
+                # phases actually completed, exactly like a done run.
                 snapshot.state = JobState.CANCELLED.value
-                snapshot.stats = {
-                    "tokens": tokens,
-                    "elapsed": elapsed,
-                    "nodes": scanner.node_count,
-                    "bytes": raw_bytes,
-                }
-                sink.emit("cancelled", elapsed=elapsed)
+                snapshot.stats = build_stats()
+                sink.emit("cancelled", elapsed=snapshot.stats["elapsed"])
                 return
 
+            validating_at = time.monotonic()
             snapshot.state = JobState.VALIDATING.value
             sink.emit("state", state=snapshot.state)
 
@@ -944,6 +1132,10 @@ class GeneratorService:
                 valid = bool(validation.ok)
                 drawable = int(validation.drawable)
                 note_warnings(getattr(validation, "reasons", None))
+                if not demo:
+                    # The bundled demo trace is a fixed artifact; its duplicate
+                    # ids or off-canvas quirks are not actionable for the user.
+                    note_warnings(getattr(validation, "warnings", None))
             except Exception:  # noqa: BLE001 - validation is contractual never-raise
                 logger.exception("validate_svg raised for job %s", handle.id)
                 note_warnings(["internal error while validating SVG"])
@@ -969,6 +1161,8 @@ class GeneratorService:
                     "demo": demo,
                     "tokens": stats["tokens"],
                     "duration": stats["elapsed"],
+                    "attempts": stats.get("attempts", 1),
+                    "attempts_detail": stats.get("attempts_detail", []),
                 }
                 self.library.save(
                     library_id,

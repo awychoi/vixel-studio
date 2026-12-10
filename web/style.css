@@ -928,6 +928,10 @@ button {
   line-height: 1.45;
 }
 
+.hint-warn {
+  color: var(--amber);
+}
+
 .token-input {
   margin-top: 8px;
 }
@@ -1603,6 +1607,35 @@ input[type="range"]::-moz-range-thumb {
   flex: none;
 }
 
+.crop-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 7px;
+  border-radius: 5px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  user-select: none;
+}
+
+.crop-toggle:hover {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.crop-toggle input {
+  width: 11px;
+  height: 11px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 .foot-sep {
   width: 1px;
   height: 13px;
@@ -1757,6 +1790,18 @@ input[type="range"]::-moz-range-thumb {
   font-size: 8.5px;
   letter-spacing: .07em;
   text-transform: uppercase;
+}
+
+.session-meta {
+  margin: 7px 0 0;
+  overflow: hidden;
+  color: var(--muted-2);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  letter-spacing: .02em;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .inspect-note {
@@ -1946,6 +1991,39 @@ input[type="range"]::-moz-range-thumb {
   flex: 1;
 }
 
+.source-tabs {
+  display: inline-flex;
+  flex: none;
+  gap: 1px;
+  padding: 1px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg-deep);
+}
+
+.source-tab {
+  padding: 1px 7px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted-2);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+
+.source-tab:hover {
+  color: var(--text);
+}
+
+.source-tab.is-active {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
 .copy-source {
   width: 22px;
   height: 22px;
@@ -2081,6 +2159,17 @@ input[type="range"]::-moz-range-thumb {
   box-shadow: 0 12px 26px rgba(0, 0, 0, .3);
 }
 
+.lib-card.is-current {
+  border-color: rgba(226, 84, 58, .55);
+  box-shadow: inset 0 0 0 1px rgba(226, 84, 58, .16);
+}
+
+.lib-card.is-current:hover,
+.lib-card.is-current:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 12px 26px rgba(0, 0, 0, .3), inset 0 0 0 1px rgba(226, 84, 58, .22);
+}
+
 .lib-open {
   display: flex;
   flex-direction: column;
@@ -2153,6 +2242,23 @@ input[type="range"]::-moz-range-thumb {
   background: rgba(232, 180, 90, .12);
 }
 
+.lib-viewing {
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  padding: 2px 5px;
+  border: 1px solid rgba(226, 84, 58, .4);
+  border-radius: 3px;
+  background: rgba(13, 15, 18, .86);
+  color: var(--accent-hot);
+  font-family: var(--font-mono);
+  font-size: 7px;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
 .lib-model {
   display: block;
   overflow: hidden;
@@ -2167,9 +2273,10 @@ input[type="range"]::-moz-range-thumb {
 
 .lib-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 2px 8px;
   padding: 0 2px 1px;
   color: var(--muted-2);
   font-family: var(--font-mono);
@@ -2179,6 +2286,7 @@ input[type="range"]::-moz-range-thumb {
 }
 
 .lib-tokens {
+  flex-basis: 100%;
   color: var(--muted);
 }
 
@@ -3222,6 +3330,18 @@ body.is-dragging::after {
     height: 13px;
   }
 
+  .foot-actions .crop-toggle {
+    min-height: 44px;
+    padding: 0 9px;
+    font-size: 11px;
+    letter-spacing: .06em;
+  }
+
+  .foot-actions .crop-toggle input {
+    width: 13px;
+    height: 13px;
+  }
+
   .only-mobile {
     display: inline-flex !important;
   }
@@ -3440,5 +3560,379 @@ body.is-dragging::after {
     animation-iteration-count: 1 !important;
     transition-duration: .001ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* UAT round 1: engine badge, stage cancel, sessions, mobile chrome    */
+/* ------------------------------------------------------------------ */
+
+.engine-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border: 1px solid rgba(232, 180, 90, .45);
+  border-radius: 3px;
+  background: rgba(232, 180, 90, .08);
+  color: var(--amber);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: .09em;
+  white-space: nowrap;
+}
+
+.engine-badge[hidden] {
+  display: none;
+}
+
+@media (min-width: 901px) {
+  .engine-badge {
+    display: none !important;
+  }
+}
+
+@media (max-width: 420px) {
+  .stage-meta-left {
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .engine-badge {
+    margin-left: 2px;
+    padding: 1px 4px;
+    font-size: 7px;
+    letter-spacing: .05em;
+  }
+
+  .meta-phase {
+    max-width: 74px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.stage-cancel {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .stage-cancel:not([hidden]) {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 44px;
+    padding: 0 10px;
+    font-size: 10px;
+  }
+}
+
+@media (max-width: 380px) {
+  .stage-cancel .cancel-square + span {
+    display: none;
+  }
+
+  .stage-cancel {
+    min-width: 44px;
+    padding: 0 8px;
+  }
+
+  .crop-toggle span {
+    display: none;
+  }
+
+  .crop-toggle {
+    padding: 0 6px;
+  }
+}
+
+.generation-note {
+  color: var(--amber);
+}
+
+.source-pre.is-trace,
+.source-pre.is-trace code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.source-jump {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 18px;
+  padding: 0 6px;
+  font-size: 8px;
+}
+
+.source-jump[hidden] {
+  display: none;
+}
+
+.trace-attempt {
+  color: var(--amber);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: .04em;
+  white-space: nowrap;
+}
+
+.trace-attempt[hidden] {
+  display: none;
+}
+
+.source-summary {
+  flex-wrap: wrap;
+}
+
+.source-jump {
+  flex: none;
+  min-width: 24px;
+}
+
+@media (max-width: 760px) {
+  .source-summary {
+    flex-wrap: wrap;
+  }
+}
+
+/* Transient notifications must never swallow taps or hide the panel. */
+.toast {
+  pointer-events: none;
+}
+
+.toast-close {
+  pointer-events: auto;
+}
+
+@media (max-width: 760px) {
+  .toast {
+    padding-right: 44px;
+  }
+
+  body.library-open .toasts {
+    top: calc(var(--topbar-h) + 10px);
+    bottom: auto;
+  }
+}
+
+@media (min-width: 1101px) {
+  body.inspector-open .toasts {
+    right: calc(20px + var(--inspector-w) + 12px);
+  }
+}
+
+/* Show the whole source (the model letterboxes to 2048², it does not crop). */
+.paper-underlay img,
+.dz-thumb {
+  object-fit: contain;
+  background: var(--paper);
+}
+
+/* Sessions: a vertical, scrollable grid on phones; visible delete on touch. */
+@media (max-width: 760px) {
+  .library-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 9px;
+    overflow-y: auto;
+  }
+
+  .lib-card {
+    width: auto;
+  }
+
+  .lib-delete {
+    top: 4px;
+    right: 4px;
+    width: 44px;
+    height: 44px;
+    opacity: 1;
+  }
+}
+
+@media (max-width: 420px) {
+  .library-list {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .lib-delete {
+    opacity: 1;
+  }
+}
+
+/* 320/360 px chrome: no overlap, labels fit their own control. */
+@media (max-width: 380px) {
+  .topbar {
+    grid-template-columns: auto auto minmax(0, 1fr);
+    gap: 6px;
+    padding: 0 10px;
+  }
+
+  .wordmark {
+    display: none;
+  }
+
+  .status-cluster {
+    min-width: 48px;
+  }
+
+  .top-actions {
+    gap: 2px;
+  }
+
+  .btn-top {
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+}
+
+@media (max-width: 420px) {
+  body.run-active #inspectorToggle {
+    padding: 0 10px;
+    font-size: 0;
+  }
+
+  body.run-active #inspectorToggle svg {
+    width: 14px;
+    height: 14px;
+  }
+}
+
+@media (max-width: 360px) {
+  #inspectorToggle {
+    padding: 0 10px;
+    font-size: 0;
+  }
+
+  #inspectorToggle svg {
+    width: 14px;
+    height: 14px;
+  }
+}
+
+@media (max-width: 760px) {
+  .stage-foot {
+    gap: 6px;
+    padding: 0 10px;
+  }
+
+  .foot-actions {
+    min-width: 0;
+  }
+}
+
+/* Grow hit areas, not glyphs. */
+@media (max-width: 760px), (pointer: coarse) {
+  .source-tab {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .copy-source {
+    width: 44px;
+    height: 44px;
+  }
+
+  .toast-close {
+    width: 44px;
+    height: 44px;
+  }
+
+  .confirm-actions .btn {
+    min-height: 44px;
+  }
+
+  .btn-top {
+    min-height: 40px;
+  }
+}
+
+@media (min-width: 761px) {
+  .source-tab {
+    min-height: 24px;
+  }
+
+  .copy-source {
+    min-width: 24px;
+    min-height: 24px;
+  }
+
+  .lib-delete {
+    min-width: 24px;
+    min-height: 24px;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Round-2 residuals                                                   */
+/* ------------------------------------------------------------------ */
+
+/* The inspector is always visible at desktop widths: keep toasts off it. */
+@media (min-width: 1101px) {
+  .toasts {
+    right: calc(20px + var(--inspector-w) + 12px);
+  }
+}
+
+/* Sessions grid: rows keep their content and the sheet scrolls. */
+@media (max-width: 760px) {
+  .library-body {
+    overflow-y: auto;
+    min-height: 0;
+  }
+
+  .library-list {
+    align-content: start;
+    grid-auto-rows: max-content;
+  }
+
+  .lib-card {
+    min-height: 0;
+  }
+
+  .library-actions .btn-tool {
+    min-height: 44px;
+  }
+}
+
+/* The stage Cancel shares the footer with the export controls while running. */
+.stage-cancel:not([hidden]) ~ #copyBtn {
+  display: none;
+}
+
+/* Complete the hit-area pass. */
+.toast-close {
+  min-width: 24px;
+  min-height: 24px;
+}
+
+.source-jump {
+  min-height: 24px;
+}
+
+@media (max-width: 760px), (pointer: coarse) {
+  .icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .btn-top {
+    min-height: 44px;
+  }
+
+  .source-jump {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 420px) {
+  .engine-badge {
+    font-size: 8px;
   }
 }

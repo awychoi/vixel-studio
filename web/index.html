@@ -53,9 +53,9 @@
       <svg viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true"><path d="M5.5 3.6v8.8L12.4 8 5.5 3.6Z" fill="currentColor"></path></svg>
       <span>Demo</span>
     </button>
-    <button type="button" class="btn btn-ghost btn-top" id="libraryBtn" aria-expanded="false" aria-controls="library" title="Browse recent traces">
-      <span>Library</span>
-      <span class="count-pill" id="libraryCount" aria-label="library count">0</span>
+    <button type="button" class="btn btn-ghost btn-top" id="libraryBtn" aria-expanded="false" aria-controls="library" aria-label="Session history" title="Browse saved sessions">
+      <span>Sessions</span>
+      <span class="count-pill" id="libraryCount" aria-label="session count">0</span>
     </button>
   </div>
 </header>
@@ -106,6 +106,7 @@
         </div>
         <div class="image-error" id="previewError" role="alert" hidden></div>
         <p class="rail-note subtle" id="imageNote">2048² model input · EXIF handled locally · HEIC &amp; AVIF supported</p>
+        <p class="rail-note subtle" id="sourceFitNote" hidden>Letterboxed onto the 2048² model canvas.</p>
         <p class="rail-alpha" id="alphaNote" hidden>Transparent areas are flattened onto white before tracing.</p>
         <p class="rail-note subtle source-context" id="sourceContext" hidden>Input for the next run</p>
         <div class="rail-notice" id="railNotice" role="status" aria-live="polite" hidden></div>
@@ -123,7 +124,7 @@
             <output class="control-value" id="tempOut" for="tempRange">0.20</output>
           </div>
           <input type="range" id="tempRange" min="0" max="1" step="0.05" value="0.2" aria-describedby="tempHint">
-          <p class="hint" id="tempHint">0 precise · 0.7 painterly</p>
+          <p class="hint" id="tempHint">0–0.3 charts &amp; diagrams · 0.5–0.8 photos; photos can loop below 0.35</p>
         </div>
 
         <div class="control">
@@ -149,6 +150,8 @@
           <input type="number" id="customTokens" class="text-input token-input" inputmode="numeric" min="256" max="30000" step="1" placeholder="256–30000" aria-label="Custom max tokens (256 to 30000)" aria-describedby="maxTokensHint" hidden>
           <p class="hint" id="maxTokensHint">Cap on generated tokens; shorter outputs may still be valid.</p>
         </div>
+
+        <p class="hint generation-note" id="generationNote" hidden></p>
 
         <div class="control">
           <div class="control-label">
@@ -185,6 +188,7 @@
         <span class="meta-phase" id="phaseLabel">Idle</span>
         <span class="meta-sep" aria-hidden="true"></span>
         <span class="meta-time" id="elapsedLabel">0:00.0</span>
+        <span class="engine-badge" id="engineBadge" hidden>DEMO ENGINE</span>
       </div>
       <div class="stage-meta stage-meta-right">
         <span id="tokenLabel">0 tok</span>
@@ -263,21 +267,29 @@
         <span class="sr-only" id="validityHelp">“Valid SVG” means the file is well-formed XML, not that it faithfully matches the source image.</span>
       </div>
       <div class="foot-actions">
-        <button type="button" class="btn btn-tool" id="downloadSvgBtn" disabled>
+        <button type="button" class="btn btn-cancel stage-cancel" id="stageCancelBtn" aria-label="Cancel trace" hidden>
+          <span class="cancel-square" aria-hidden="true"></span>
+          <span>Cancel</span>
+        </button>
+        <label class="crop-toggle" title="Crop empty margins when exporting">
+          <input type="checkbox" id="cropMargins" aria-label="Crop empty margins when exporting" checked>
+          <span>Crop</span>
+        </label>
+        <button type="button" class="btn btn-tool" id="downloadSvgBtn" aria-label="Download SVG" disabled>
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><path d="M8 2.5v7m0 0L5.2 6.7M8 9.5l2.8-2.8M2.8 11.5v1.2c0 .5.4.8.8.8h8.8c.4 0 .8-.3.8-.8v-1.2" stroke-linecap="round" stroke-linejoin="round"></path></svg>
           SVG
         </button>
-        <button type="button" class="btn btn-tool" id="downloadPngBtn" disabled>
+        <button type="button" class="btn btn-tool" id="downloadPngBtn" aria-label="Download PNG" disabled>
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="2.3" y="2.8" width="11.4" height="10.4" rx="1.3"></rect><path d="M2.8 10.5 6 7.4l2.4 2.2 1.7-1.4 2.9 2.4" stroke-linecap="round" stroke-linejoin="round"></path><circle cx="6" cy="5.6" r=".9"></circle></svg>
           PNG
         </button>
-        <button type="button" class="btn btn-tool" id="copyBtn" disabled>
+        <button type="button" class="btn btn-tool" id="copyBtn" aria-label="Copy SVG" disabled>
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"></rect><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke-linecap="round"></path></svg>
           Copy
         </button>
         <span class="foot-sep" aria-hidden="true"></span>
-        <button type="button" class="btn btn-tool only-mobile" id="railToggle" aria-expanded="false" aria-controls="rail">Image</button>
-        <button type="button" class="btn btn-tool only-narrow" id="inspectorToggle" aria-expanded="false" aria-controls="inspector">
+        <button type="button" class="btn btn-tool only-mobile" id="railToggle" aria-expanded="false" aria-controls="rail" aria-label="Image setup">Image</button>
+        <button type="button" class="btn btn-tool only-narrow" id="inspectorToggle" aria-expanded="false" aria-controls="inspector" aria-label="Inspector">
           Inspector
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><path d="M3 5h10M3 8h10M3 11h10" stroke-linecap="round"></path></svg>
         </button>
@@ -324,6 +336,7 @@
           <span id="statBackend" title="Checkpoint that produced this trace">backend · —</span>
           <span id="statBytes">0 B</span>
         </div>
+        <p class="session-meta" id="sessionMeta" hidden></p>
         <p class="inspect-note" id="truncationNote" hidden>Partial output — the model stopped before closing the SVG</p>
       </section>
 
@@ -371,13 +384,19 @@
               <svg viewBox="0 0 12 8" width="9" height="6" fill="none" stroke="currentColor" stroke-width="1.3"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
             </span>
             <span class="inspect-heading">Source</span>
+            <div class="source-tabs" id="sourceTabs" role="tablist" aria-label="Source view">
+              <button type="button" class="source-tab is-active" id="svgTab" role="tab" aria-selected="true" aria-controls="sourceScroll" tabindex="0">SVG</button>
+              <button type="button" class="source-tab" id="traceTab" role="tab" aria-selected="false" aria-controls="sourceScroll" tabindex="-1" hidden>Trace</button>
+            </div>
+            <span class="trace-attempt" id="traceAttempt" hidden></span>
             <span class="summary-meta" id="sourceMeta">0 chars</span>
+            <button type="button" class="btn btn-tool source-jump" id="traceJumpBtn" aria-label="Jump to the end of the trace" hidden title="Jump to the end of the trace">End</button>
             <span class="summary-spacer"></span>
             <button type="button" class="icon-btn copy-source" id="copySourceBtn" aria-label="Copy SVG source" disabled>
               <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"></rect><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke-linecap="round"></path></svg>
             </button>
           </summary>
-          <pre class="source-pre" id="sourceScroll" tabindex="0" aria-label="Raw SVG stream"><code id="codePane"></code></pre>
+          <pre class="source-pre" id="sourceScroll" role="tabpanel" aria-labelledby="svgTab" tabindex="0" aria-label="Raw SVG stream"><code id="codePane"></code></pre>
         </details>
       </section>
 
@@ -386,24 +405,24 @@
   </aside>
 </main>
 
-<section class="library" id="library" aria-label="Trace library" hidden>
+<section class="library" id="library" aria-label="Sessions" hidden>
   <div class="library-head">
     <div class="library-title">
-      <span class="eyebrow">Library</span>
-      <span class="library-sub" id="librarySub">recent traces</span>
+      <span class="eyebrow" id="libraryTitle">Sessions</span>
+      <span class="library-sub" id="librarySub">session history</span>
     </div>
     <div class="library-actions">
       <button type="button" class="btn btn-tool" id="refreshLibraryBtn">
         <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.8v3.4h-3.4" stroke-linecap="round" stroke-linejoin="round"></path></svg>
         Refresh
       </button>
-      <button type="button" class="icon-btn" id="closeLibrary" aria-label="Close library">
+      <button type="button" class="icon-btn" id="closeLibrary" aria-label="Close sessions">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
       </button>
     </div>
   </div>
   <div class="library-body">
-    <p class="library-empty" id="libraryEmpty">No traces yet. Finished traces land here automatically.</p>
+    <p class="library-empty" id="libraryEmpty">No sessions yet. Finished traces land here automatically.</p>
     <ul class="library-list" id="libraryList"></ul>
   </div>
 </section>
@@ -523,12 +542,12 @@
 
 <dialog class="confirm-dialog" id="confirmDialog" aria-labelledby="confirmTitle" aria-describedby="confirmCopy">
   <form method="dialog" class="confirm-body">
-    <span class="eyebrow" id="confirmKicker">Delete trace</span>
-    <h2 class="confirm-title" id="confirmTitle">Remove this trace?</h2>
-    <p class="confirm-copy" id="confirmCopy">This removes the selected SVG and its source image from the local library. It cannot be undone.</p>
+    <span class="eyebrow" id="confirmKicker">Delete session</span>
+    <h2 class="confirm-title" id="confirmTitle">Remove this session?</h2>
+    <p class="confirm-copy" id="confirmCopy">This removes the selected SVG and its source image from the local session history. It cannot be undone.</p>
     <div class="confirm-actions">
       <button type="submit" class="btn btn-ghost" value="cancel" id="confirmCancel">Cancel</button>
-      <button type="submit" class="btn btn-danger" value="confirm" id="confirmDelete">Delete</button>
+      <button type="submit" class="btn btn-danger" value="confirm" id="confirmDelete">Delete session</button>
     </div>
   </form>
 </dialog>

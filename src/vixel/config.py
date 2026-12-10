@@ -43,6 +43,14 @@ class Settings:
     max_tokens: int = 20000
     demo_rate: float = 420.0
     demo_trace: str = "real-sunset.jsonl"
+    # A real generation that degenerates into a repetition loop is retried once
+    # at a higher temperature: greedy decoding on photos is the documented
+    # failure mode, and the vision embedding is cached so the retry is decode-only.
+    retry_loops: bool = True
+    loop_retry_temperature: float = 0.6
+    #: Stop growing one path/points value past this many coordinate sets.  A
+    #: runaway attribute is bounded so it cannot monopolise a job.
+    max_path_points: int = 1500
 
     @classmethod
     def from_env(cls) -> Settings:

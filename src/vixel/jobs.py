@@ -148,11 +148,16 @@ class Library:
             return None
 
         source_path = self.source_path(library_id)
+        trace_path = self.trace_path(library_id)
         meta["id"] = library_id
         meta["created"] = _as_created(meta.get("created"), self._fallback_created(d))
         meta["has_source"] = source_path is not None
+        meta["has_trace"] = trace_path is not None
         meta["url_svg"] = f"/api/library/{library_id}/svg"
         meta["url_source"] = f"/api/library/{library_id}/source"
+        meta["url_trace"] = (
+            f"/api/library/{library_id}/trace" if meta["has_trace"] else None
+        )
         # Documented in CONTRACT.md §5 as ``svg`` / ``source``.
         meta["svg"] = meta["url_svg"]
         meta["source"] = meta["url_source"] if meta["has_source"] else None
@@ -197,6 +202,80 @@ class Library:
         except ValueError:
             return None
         return self._file(d, "source.png")
+
+    def trace_path(self, library_id: str) -> Path | None:
+        try:
+            d = self._dir(library_id)
+        except ValueError:
+            return None
+        return self._file(d, "trace.jsonl")
+
+    def trace(
+        self, library_id: str, *, max_chars: int = 2_000_000
+    ) -> dict[str, Any] | None:
+        """Reconstruct the raw model stream saved as ``trace.jsonl``.
+
+        The trace is a best-effort replay artifact: a corrupt or unreadable
+        line is skipped, never raised. Missing sessions (or sessions saved
+        without a trace) return ``None``. When the concatenated text exceeds
+        ``max_chars`` only its tail is returned - the end of the stream is the
+        useful part for inspection - while ``tokens`` still counts the whole
+        file.
+        """
+        meta = self.get(library_id)
+        if meta is None:
+            return None
+        path = self.trace_path(library_id)
+        if path is None:
+            return None
+        stats = meta.get("stats") if isinstance(meta.get("stats"), dict) else {}
+        attempts = stats.get("attempts") or meta.get("attempts") or 1
+        try:
+            attempts = max(1, int(attempts))
+        except (TypeError, ValueError):
+            attempts = 1
+        tokens = 0
+        parts: list[str] = []
+        try:
+            handle = path.open("r", encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        try:
+            with handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(item, dict):
+                        continue
+                    delta = item.get("d")
+                    if not isinstance(delta, str):
+                        delta = item.get("text")
+                    if not isinstance(delta, str):
+                        continue
+                    tokens += 1
+                    parts.append(delta)
+        except OSError:  # pragma: no cover - a read error keeps what was parsed
+            pass
+        text = "".join(parts)
+        truncated = len(text) > max_chars
+        if truncated:
+            text = text[-max_chars:] if max_chars > 0 else ""
+        return {
+            "tokens": tokens,
+            "bytes": len(text.encode("utf-8")),
+            "text": text,
+            # ``capped`` is the 2M-character tail cap, NOT model truncation.
+            # ``truncated`` stays as a documented legacy alias.
+            "capped": truncated,
+            "truncated": truncated,
+            "attempt": attempts,
+            "attempts": attempts,
+        }
 
     def delete(self, library_id: str) -> bool:
         try:

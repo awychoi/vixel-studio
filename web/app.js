@@ -16,6 +16,7 @@ import {
   conversionPhaseIndex,
   conversionPhaseLabel,
   conversionStepState,
+  cropViewBox,
   deleteTraceCopy,
   downloadNotice,
   drawerA11yState,
@@ -43,6 +44,10 @@ import {
   previewMetaText,
   renderModelList,
   resolveTokenBudget,
+  sessionCardMeta,
+  sessionMetaLine,
+  sessionPhases,
+  sessionStats,
   statusView,
   streamPhaseHint,
   terminalAnnouncement,
@@ -67,6 +72,14 @@ const PREVIEW_TIMEOUT_MS = 20000;
 const CANCEL_SETTLE_MS = 250;
 const CANCEL_SETTLE_TIMEOUT_MS = 12000;
 const TOKEN_STORAGE_KEY = 'vixel.maxTokens';
+const CROP_STORAGE_KEY = 'vixel.crop';
+const TEMP_HINT_NORMAL =
+  '0–0.3 charts & diagrams · 0.5–0.8 photos; photos can loop below 0.35';
+const TEMP_HINT_WARN =
+  'Photos can loop at this temperature — 0.5–0.8 is safer; charts prefer 0–0.3.';
+const DEMO_UPLOAD_REASON =
+  'The demo engine cannot trace uploads; use the Demo button or start a local checkpoint.';
+const GENERATION_NOTE = 'Restored from this session — used for the next trace.';
 const PHASE_ORDER = ['encoding', 'prefill', 'streaming', 'validating'];
 const PHASE_LABELS = {
   encoding: 'Encoding',
@@ -110,11 +123,13 @@ const dom = {
   fileMeta: byId('fileMeta'),
   clearFile: byId('clearFile'),
   imageNote: byId('imageNote'),
+  sourceFitNote: byId('sourceFitNote'),
   previewError: byId('previewError'),
   alphaNote: byId('alphaNote'),
   sourceContext: byId('sourceContext'),
   tempRange: byId('tempRange'),
   tempOut: byId('tempOut'),
+  tempHint: byId('tempHint'),
   maxTokens: byId('maxTokens'),
   customTokens: byId('customTokens'),
   seed: byId('seed'),
@@ -167,6 +182,12 @@ const dom = {
   canvasMeta: byId('canvasMeta'),
   truncationBadge: byId('truncationBadge'),
   validityHelp: byId('validityHelp'),
+  cropMargins: byId('cropMargins'),
+  engineBadge: byId('engineBadge'),
+  stageCancelBtn: byId('stageCancelBtn'),
+  generationNote: byId('generationNote'),
+  traceJumpBtn: byId('traceJumpBtn'),
+  traceAttempt: byId('traceAttempt'),
   downloadSvgBtn: byId('downloadSvgBtn'),
   downloadPngBtn: byId('downloadPngBtn'),
   copyBtn: byId('copyBtn'),
@@ -183,6 +204,7 @@ const dom = {
   statNodes: byId('statNodes'),
   statBackend: byId('statBackend'),
   statBytes: byId('statBytes'),
+  sessionMeta: byId('sessionMeta'),
   truncationNote: byId('truncationNote'),
   jobIdLabel: byId('jobIdLabel'),
   timeline: byId('timeline'),
@@ -194,6 +216,9 @@ const dom = {
   sourceMeta: byId('sourceMeta'),
   sourceScroll: byId('sourceScroll'),
   codePane: byId('codePane'),
+  sourceTabs: byId('sourceTabs'),
+  svgTab: byId('svgTab'),
+  traceTab: byId('traceTab'),
   copySourceBtn: byId('copySourceBtn'),
 
   library: byId('library'),
@@ -288,12 +313,24 @@ const state = {
   codeChars: 0,
   codeTruncated: false,
   finalSvg: '',
+  draftSvg: '',
+  params: null,
+  attempts: 1,
+  sourceTab: 'svg', // 'svg' | 'trace'
+  rawTrace: '',
+  rawTraceId: '',
+  rawTraceTruncated: false,
+  traceReady: false,
+  traceLoading: false,
+  traceController: null,
+  traceCache: new Map(),
   libraryId: '',
   libraryCount: 0,
   warnings: [],
   stats: { tokens: 0, tps: 0, bytes: 0, ttft: null, elements: 0 },
   library: [],
   libraryOpen: false,
+  demoGateAnnounced: false,
   libraryLoading: false,
   healthInFlight: false,
   healthTimer: null,
@@ -487,6 +524,7 @@ function updateCanvasMeta() {
     finalSvg: Boolean(state.finalSvg),
     elements: state.stats.elements,
     invalid: state.invalid,
+    truncated: Boolean(state.truncated),
     hasSource: Boolean(state.image || state.demoPreview || state.loadedSource || state.underlayWanted),
     viewBox: state.viewBox,
     sourceState: sourceCanvasState(),
@@ -553,13 +591,29 @@ function toast(kind, message, title = '', options = {}) {
   close.addEventListener('click', dismiss);
   el.append(kicker, copy, close);
   dom.toasts.append(el);
-  while (dom.toasts.children.length > 4) dom.toasts.firstElementChild.remove();
+  const maxToasts = window.matchMedia('(max-width: 760px)').matches ? 2 : 4;
+  while (dom.toasts.children.length > maxToasts) {
+    dom.toasts.firstElementChild.remove();
+  }
   window.setTimeout(dismiss, kind === 'error' ? 7600 : 5600);
 }
 
 /* ------------------------------------------------------------------ */
 /* Status, health, notices                                             */
 /* ------------------------------------------------------------------ */
+
+function renderEngineBadge() {
+  if (!dom.engineBadge) return;
+  const demo = Boolean(state.health && state.health.real === false);
+  // A restored session carries its own checkpoint provenance; the stage badge
+  // is about the engine a *new* run would use, so hide it while viewing one.
+  const restored = Boolean(state.libraryId) && !state.running && !state.demo;
+  dom.engineBadge.hidden = !demo || restored;
+  dom.engineBadge.setAttribute(
+    'aria-label',
+    'Demo engine. The bundled trace needs no model.',
+  );
+}
 
 function renderStatus() {
   const view = statusView({
@@ -582,6 +636,7 @@ function renderStatus() {
       String(Boolean(state.running || state.externalBusy || state.cancelPending)),
     );
   }
+  renderEngineBadge();
 }
 
 function clearCompleteFlash() {
@@ -690,10 +745,10 @@ function applyHealth(health) {
     setPhase('Busy');
     dom.timelineMeta.textContent = 'busy';
   } else if (!state.externalBusy && wasExternalBusy && !state.running) {
-    const idlePhase = state.libraryId ? 'Library' : 'Idle';
+    const idlePhase = state.libraryId ? 'Sessions' : 'Idle';
     if (dom.phaseLabel.textContent === 'Busy') setPhase(idlePhase);
     if (dom.timelineMeta.textContent === 'busy') {
-      dom.timelineMeta.textContent = state.libraryId ? 'library' : 'idle';
+      dom.timelineMeta.textContent = state.libraryId ? 'restored' : 'idle';
     }
   }
 
@@ -825,6 +880,7 @@ function canTrace() {
 function updateControls() {
   const running = state.running;
   const hasImage = Boolean(state.image);
+  document.body.classList.toggle('run-active', running);
   const hasSvg = Boolean(state.finalSvg);
   const hasCode = Boolean(state.code);
   const gate = currentGate();
@@ -842,12 +898,42 @@ function updateControls() {
   dom.cancelBtn.hidden = !running;
   dom.cancelBtn.disabled = running ? state.cancelRequested : false;
   dom.cancelLabel.textContent = state.cancelRequested ? 'Cancelling…' : 'Cancel trace';
+  if (dom.stageCancelBtn) {
+    dom.stageCancelBtn.hidden = !(running && isRailDrawer());
+    dom.stageCancelBtn.disabled = running ? state.cancelRequested : false;
+  }
 
-  const gateShown = gate.blocked && !running;
+  const demoBlocked = hasImage && !running && !isRealHealth(state.health);
+  const gateShown = (gate.blocked && !running) || demoBlocked;
+  const gateText =
+    gate.blocked && !running ? gate.reason : demoBlocked ? DEMO_UPLOAD_REASON : '';
   dom.gateNotice.hidden = !gateShown;
-  dom.gateNotice.textContent = gateShown ? gate.reason : '';
+  dom.gateNotice.textContent = gateText;
   dom.emptyGateNotice.hidden = !gateShown;
-  dom.emptyGateNotice.textContent = gateShown ? gate.reason : '';
+  dom.emptyGateNotice.textContent = gateText;
+  if (dom.traceBtn) {
+    if (gateText) dom.traceBtn.setAttribute('aria-describedby', 'gateNotice');
+    else dom.traceBtn.removeAttribute('aria-describedby');
+  }
+  // The demo reason is announced once through #announcer; the visible notice is
+  // not a second live region while it is showing the demo reason.
+  const demoReasonShown = demoBlocked && gateText === DEMO_UPLOAD_REASON;
+  const railVisible = !isRailDrawer() || document.body.classList.contains('rail-open');
+  if (dom.gateNotice) {
+    dom.gateNotice.setAttribute(
+      'aria-live',
+      demoReasonShown || !railVisible ? 'off' : 'polite',
+    );
+  }
+  if (dom.emptyGateNotice) {
+    dom.emptyGateNotice.setAttribute('aria-live', railVisible ? 'off' : 'polite');
+  }
+  if (demoReasonShown && !state.demoGateAnnounced) {
+    state.demoGateAnnounced = true;
+    announce(DEMO_UPLOAD_REASON);
+  } else if (!demoReasonShown) {
+    state.demoGateAnnounced = false;
+  }
 
   dom.traceBtn.disabled = running || !canTrace() || gate.blocked;
   dom.traceLabel.textContent = running
@@ -856,11 +942,17 @@ function updateControls() {
       ? 'Preparing preview…'
       : 'Trace image';
 
-  dom.downloadSvgBtn.disabled = !hasSvg;
-  dom.downloadPngBtn.disabled = !hasSvg;
-  dom.copyBtn.disabled = !(hasSvg || hasCode);
-  dom.copySourceBtn.disabled = !hasCode;
-  dom.copySourceBtn.title = hasCode ? 'Copy SVG source' : 'No source yet';
+  const hasExport = hasSvg || Boolean(state.draftSvg);
+  dom.downloadSvgBtn.disabled = !hasExport;
+  dom.downloadPngBtn.disabled = !hasExport;
+  dom.copyBtn.disabled = !hasExport;
+  const sourceText = currentSourceText();
+  dom.copySourceBtn.disabled = !sourceText;
+  dom.copySourceBtn.title = sourceText
+    ? state.sourceTab === 'trace'
+      ? 'Copy raw token trace'
+      : 'Copy SVG source'
+    : 'No source yet';
 
   let reason = 'Start trace (⌘↵)';
   if (running) reason = 'A trace is in progress';
@@ -870,7 +962,7 @@ function updateControls() {
   else if (!hasImage) reason = 'Choose an image first';
   else if (state.preview.status === 'loading') reason = 'Preparing the image preview';
   else if (state.preview.status === 'error') reason = 'Fix the image preview error before tracing';
-  else if (!isRealHealth(state.health)) reason = 'Demo engine — use the Demo button, or start the MLX model';
+  else if (!isRealHealth(state.health)) reason = DEMO_UPLOAD_REASON;
   else if (!state.modelReady) reason = 'The MLX model is not ready yet';
   else if (state.externalBusy) reason = 'Another trace is running';
   dom.traceBtn.title = reason;
@@ -887,6 +979,12 @@ function updateControls() {
  * from a control they moved to.
  */
 function focusCancelOnStart() {
+  if (isRailDrawer() && dom.stageCancelBtn) {
+    dom.stageCancelBtn.hidden = false;
+    dom.stageCancelBtn.disabled = false;
+    dom.stageCancelBtn.focus({ preventScroll: false });
+    return;
+  }
   if (!dom.cancelBtn || dom.cancelBtn.hidden) return;
   if (dom.cancelBtn.closest('[inert]') && isRailDrawer()) {
     setRailOpen(true, { focus: false });
@@ -903,7 +1001,9 @@ function focusWasOnTraceOrBody() {
     active === document.body ||
     active === document.documentElement ||
     active === dom.cancelBtn ||
-    dom.cancelBtn.contains(active)
+    dom.cancelBtn.contains(active) ||
+    (dom.stageCancelBtn &&
+      (active === dom.stageCancelBtn || dom.stageCancelBtn.contains(active)))
   );
 }
 
@@ -921,6 +1021,11 @@ function focusTraceAfterTerminal() {
     }
     return;
   }
+  if (isRailDrawer() && !document.body.classList.contains('rail-open')) {
+    // Never reopen the setup drawer over the finished canvas on a phone.
+    dom.stage.focus({ preventScroll: true });
+    return;
+  }
   if (dom.traceBtn.closest('[inert]') && isRailDrawer()) {
     setRailOpen(true, { focus: false });
   }
@@ -934,6 +1039,42 @@ function setTemperatureFill() {
   const pct = Number.isFinite(value) ? Math.round(value * 100) : 20;
   dom.tempRange.style.setProperty('--p', `${pct}%`);
   dom.tempOut.textContent = (Number.isFinite(value) ? value : 0).toFixed(2);
+  if (dom.tempHint) {
+    const low = Number.isFinite(value) && value < 0.2;
+    dom.tempHint.classList.toggle('hint-warn', low);
+    dom.tempHint.textContent = low ? TEMP_HINT_WARN : TEMP_HINT_NORMAL;
+  }
+}
+
+function showGenerationNote() {
+  if (!dom.generationNote) return;
+  dom.generationNote.textContent = GENERATION_NOTE;
+  dom.generationNote.hidden = false;
+}
+
+function clearGenerationNote() {
+  if (!dom.generationNote) return;
+  dom.generationNote.hidden = true;
+  dom.generationNote.textContent = '';
+}
+
+/** Apply a saved session's requested settings to the next-run controls. */
+function applyRestoredParams(item) {
+  const params = item && item.params && typeof item.params === 'object' ? item.params : null;
+  if (!params) {
+    clearGenerationNote();
+    return;
+  }
+  const temperature = Number(params.temperature);
+  if (Number.isFinite(temperature)) {
+    dom.tempRange.value = String(temperature);
+    setTemperatureFill();
+  }
+  const maxTokens = Number(params.max_tokens);
+  if (Number.isFinite(maxTokens)) applyTokenBudget(maxTokens);
+  const seed = params.seed;
+  dom.seed.value = seed === null || seed === undefined ? '' : String(seed);
+  showGenerationNote();
 }
 
 function syncTokenControl() {
@@ -970,6 +1111,26 @@ function restoreTokenBudget() {
 function persistTokenBudget(value) {
   try {
     window.localStorage.setItem(TOKEN_STORAGE_KEY, String(value));
+  } catch {
+    /* private mode / disabled storage */
+  }
+}
+
+function restoreCropPreference() {
+  if (!dom.cropMargins) return;
+  let stored = '';
+  try {
+    stored = window.localStorage.getItem(CROP_STORAGE_KEY) || '';
+  } catch {
+    stored = '';
+  }
+  dom.cropMargins.checked = stored !== '0';
+}
+
+function persistCropPreference() {
+  if (!dom.cropMargins) return;
+  try {
+    window.localStorage.setItem(CROP_STORAGE_KEY, dom.cropMargins.checked ? '1' : '0');
   } catch {
     /* private mode / disabled storage */
   }
@@ -1394,6 +1555,7 @@ function updateFileUI() {
   dzPreview.hidden = !has;
   dom.clearFile.hidden = !fileSource;
   dom.imageNote.hidden = has;
+  if (dom.sourceFitNote) dom.sourceFitNote.hidden = !has;
 
   const showAlpha = Boolean(
     fileSource && state.preview.status === 'ready' && state.preview.alpha,
@@ -1483,7 +1645,11 @@ function clearOutput() {
   state.codeChars = 0;
   state.codeTruncated = false;
   state.finalSvg = '';
+  state.draftSvg = '';
+  state.attempts = 1;
   state.libraryId = '';
+  state.params = null;
+  clearGenerationNote();
   state.invalid = false;
   state.validated = false;
   state.truncated = false;
@@ -1495,6 +1661,7 @@ function clearOutput() {
   state.activePhase = '';
   state.lastSeq = 0;
   state.serverNodes = 0;
+  state.elapsed = 0;
   state.stats = { tokens: 0, tps: 0, bytes: 0, ttft: null, elements: 0 };
   state.jobId = '';
   state.jobShort = '';
@@ -1503,6 +1670,7 @@ function clearOutput() {
   resetStatsUI();
   resetTimeline();
   renderWarnings();
+  renderSessionMeta(null);
   prepareFreshCanvas();
 
   syncEmptyState();
@@ -1528,15 +1696,25 @@ function selectFile(file) {
   const type = String(file.type || '').toLowerCase();
   const name = String(file.name || '');
   const imageByName = /\.(png|jpe?g|webp|gif|bmp|tiff?|heic|heif|avif)$/i.test(name);
+  const retainedName =
+    state.image &&
+    state.image.file &&
+    state.image.file.name &&
+    state.preview.status !== 'error'
+      ? String(state.image.file.name)
+      : '';
+  const retainedClause = retainedName
+    ? `${retainedName} is still selected.`
+    : 'Nothing is selected.';
   if (!type.startsWith('image/') && !imageByName) {
     rejectSelectedFile(
-      'That file is not an image. Choose PNG, JPG, HEIC, WebP, GIF, BMP, TIFF, or AVIF.',
+      `${name || 'That file'} is not an image. Choose PNG, JPG, HEIC, WebP, GIF, BMP, TIFF, or AVIF. ${retainedClause}`,
     );
     return;
   }
   if (file.size > MAX_UPLOAD_BYTES) {
     rejectSelectedFile(
-      `That image is ${fmt.bytes(file.size)}. The upload limit is ${fmt.bytes(MAX_UPLOAD_BYTES)}.`,
+      `${name || 'That image'} is ${fmt.bytes(file.size)}; the limit is ${fmt.bytes(MAX_UPLOAD_BYTES)}. ${retainedClause}`,
     );
     return;
   }
@@ -1641,6 +1819,18 @@ function serializeStage() {
   }
 }
 
+/** Bytes/elements of the *artifact* the user can inspect and export. */
+function artifactTelemetry(svgText) {
+  const text = String(svgText || '');
+  const bytes = new TextEncoder().encode(text).length;
+  if (!text.trim()) return { bytes: 0, elements: 0 };
+  try {
+    return { bytes, elements: countElements(parseSvgText(text)) };
+  } catch {
+    return { bytes, elements: 0 };
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Stats, code pane, timeline                                          */
 /* ------------------------------------------------------------------ */
@@ -1656,7 +1846,13 @@ function updateStatsUI() {
       : '—';
   dom.statTokens.textContent = fmt.number(stats.tokens);
   dom.statNodes.textContent = fmt.number(stats.elements);
-  dom.statBytes.textContent = fmt.bytes(stats.bytes);
+  dom.statNodes.title = 'Elements in the final SVG document';
+  dom.statBytes.textContent = `SVG ${fmt.bytes(stats.bytes)}`;
+  dom.statBytes.title = 'Final SVG document size (UTF-8 bytes)';
+  dom.statBytes.setAttribute(
+    'aria-label',
+    `Final SVG document size: ${fmt.bytes(stats.bytes)}`,
+  );
 
   dom.tokenLabel.textContent = `${fmt.number(stats.tokens)} tok`;
   dom.tpsLabel.textContent =
@@ -1672,20 +1868,102 @@ function setProgress(ratio) {
   dom.progressBar.style.width = `${clamped * 100}%`;
 }
 
+function currentSourceText() {
+  return state.sourceTab === 'trace' ? state.rawTrace : state.finalSvg;
+}
+
+function sourceTraceAvailable() {
+  return Boolean(state.rawTrace || state.traceReady || state.traceLoading || state.running);
+}
+
+function syncSourceTabs() {
+  const available = sourceTraceAvailable();
+  if (!available && state.sourceTab === 'trace') state.sourceTab = 'svg';
+  const traceSelected = state.sourceTab === 'trace';
+  dom.traceTab.hidden = !available;
+  dom.traceTab.classList.toggle('is-active', traceSelected);
+  dom.traceTab.setAttribute('aria-selected', String(traceSelected));
+  dom.traceTab.tabIndex = traceSelected ? 0 : -1;
+  dom.svgTab.classList.toggle('is-active', !traceSelected);
+  dom.svgTab.setAttribute('aria-selected', String(!traceSelected));
+  dom.svgTab.tabIndex = traceSelected ? -1 : 0;
+  dom.sourceScroll.setAttribute('aria-labelledby', traceSelected ? 'traceTab' : 'svgTab');
+  dom.sourceScroll.setAttribute(
+    'aria-label',
+    traceSelected ? 'Raw model token stream' : 'Final SVG document',
+  );
+  dom.sourceScroll.classList.toggle('is-trace', traceSelected);
+  if (dom.traceJumpBtn) dom.traceJumpBtn.hidden = !traceSelected;
+  if (dom.traceAttempt) {
+    const multiple = traceSelected && state.attempts > 1;
+    dom.traceAttempt.hidden = !multiple;
+    dom.traceAttempt.textContent = multiple
+      ? `Attempt ${state.attempts} of ${state.attempts}`
+      : '';
+    dom.traceAttempt.title = multiple
+      ? `Attempt ${state.attempts} of ${state.attempts} — final model stream (attempt 1 not saved)`
+      : '';
+  }
+}
+
 function updateCodeMeta() {
-  dom.sourceMeta.textContent = state.codeChars
-    ? `${fmt.number(state.codeChars)} chars${state.codeTruncated ? ' · capped' : ''}`
-    : '0 chars';
-  dom.copySourceBtn.disabled = !state.code;
+  const text = currentSourceText();
+  const chars = text.length;
+  const loading = state.sourceTab === 'trace' && state.traceLoading && !chars;
+  if (loading) {
+    dom.sourceMeta.textContent = 'loading trace…';
+  } else {
+    const capped = state.sourceTab === 'trace' && state.rawTraceTruncated;
+    dom.sourceMeta.textContent = `${fmt.number(chars)} chars${capped && chars ? ' · capped' : ''}`;
+  }
+  dom.copySourceBtn.disabled = !chars;
+  dom.copySourceBtn.title = chars
+    ? state.sourceTab === 'trace'
+      ? 'Copy raw token trace'
+      : 'Copy SVG source'
+    : 'No source yet';
+  dom.copySourceBtn.setAttribute(
+    'aria-label',
+    chars
+      ? state.sourceTab === 'trace'
+        ? 'Copy raw token trace'
+        : 'Copy SVG source'
+      : 'No source yet',
+  );
   dom.copyBtn.disabled = !(state.code || state.finalSvg);
 }
 
+function renderSourcePane() {
+  dom.codePane.textContent = currentSourceText();
+  dom.sourceScroll.scrollTop = 0;
+  updateCodeMeta();
+}
+
+function abortTraceFetch() {
+  if (state.traceController) {
+    try {
+      state.traceController.abort();
+    } catch {
+      /* already settled */
+    }
+    state.traceController = null;
+  }
+  state.traceLoading = false;
+}
+
 function resetCodePane() {
+  abortTraceFetch();
   state.code = '';
   state.codeChars = 0;
   state.codeTruncated = false;
+  state.rawTrace = '';
+  state.rawTraceId = '';
+  state.rawTraceTruncated = false;
+  state.traceReady = false;
+  state.sourceTab = 'svg';
   dom.codePane.textContent = '';
   dom.sourceScroll.scrollTop = 0;
+  syncSourceTabs();
   updateCodeMeta();
 }
 
@@ -1698,9 +1976,119 @@ function setCode(text) {
     state.codeChars = state.code.length;
     state.codeTruncated = true;
   }
-  dom.codePane.textContent = state.code;
-  dom.sourceScroll.scrollTop = 0;
+  if (state.sourceTab === 'svg') renderSourcePane();
+  else updateCodeMeta();
+}
+
+function cacheTrace(key, text) {
+  if (!key) return;
+  const id = String(key);
+  if (state.traceCache.has(id)) state.traceCache.delete(id);
+  state.traceCache.set(id, text);
+  while (state.traceCache.size > 8) {
+    const oldest = state.traceCache.keys().next().value;
+    state.traceCache.delete(oldest);
+  }
+}
+
+function applyTrace(key, text, truncated = false) {
+  const id = String(key);
+  let value = typeof text === 'string' ? text : '';
+  let capped = Boolean(truncated);
+  if (value.length > MAX_CODE_CHARS) {
+    value = value.slice(-MAX_CODE_CHARS);
+    capped = true;
+  }
+  cacheTrace(id, value);
+  if (String(state.libraryId) !== id) return;
+  state.rawTrace = value;
+  state.rawTraceId = id;
+  state.rawTraceTruncated = capped;
+  state.traceReady = Boolean(value);
+  if (!state.traceReady && state.sourceTab === 'trace') state.sourceTab = 'svg';
+  syncSourceTabs();
+  if (state.sourceTab === 'trace') {
+    renderSourcePane();
+    window.requestAnimationFrame(() => {
+      try {
+        dom.sourceScroll.scrollIntoView({ block: 'nearest' });
+      } catch {
+        /* detached inspector */
+      }
+    });
+  } else {
+    updateCodeMeta();
+  }
+}
+
+async function loadSessionTrace(id) {
+  const key = String(id || '');
+  if (!key || state.traceLoading) return;
+  if (state.traceCache.has(key)) {
+    applyTrace(key, state.traceCache.get(key));
+    return;
+  }
+  const controller = new AbortController();
+  state.traceController = controller;
+  state.traceLoading = true;
   updateCodeMeta();
+  try {
+    const res = await fetch(`/api/library/${encodeURIComponent(key)}/trace`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`trace ${res.status}`);
+    const payload = await res.json();
+    if (String(state.libraryId) !== key) return;
+    applyTrace(
+      key,
+      payload && typeof payload.text === 'string' ? payload.text : '',
+      Boolean(payload && (payload.capped === true || payload.truncated === true)),
+    );
+  } catch (error) {
+    if (error && error.name === 'AbortError') return;
+    if (String(state.libraryId) !== key) return;
+    state.rawTrace = '';
+    state.rawTraceId = '';
+    state.rawTraceTruncated = false;
+    state.traceReady = false;
+    if (state.sourceTab === 'trace') state.sourceTab = 'svg';
+    syncSourceTabs();
+    renderSourcePane();
+    toast('warn', 'The raw token trace for this session is unavailable.');
+  } finally {
+    if (state.traceController === controller) {
+      state.traceController = null;
+      state.traceLoading = false;
+      if (String(state.libraryId) === key) {
+        syncSourceTabs();
+        updateCodeMeta();
+      }
+    }
+  }
+}
+
+function setSourceTab(tab, { focus = false } = {}) {
+  const next = tab === 'trace' && sourceTraceAvailable() ? 'trace' : 'svg';
+  state.sourceTab = next;
+  syncSourceTabs();
+  if (next === 'trace' && dom.sourceDetails) dom.sourceDetails.open = true;
+  renderSourcePane();
+  if (next === 'trace') {
+    window.requestAnimationFrame(() => {
+      try {
+        dom.sourceScroll.scrollIntoView({ block: 'nearest' });
+      } catch {
+        /* detached inspector */
+      }
+    });
+  }
+  if (focus) (next === 'trace' ? dom.traceTab : dom.svgTab).focus();
+  if (next === 'trace' && String(state.libraryId) && !state.rawTrace && !state.traceLoading) {
+    loadSessionTrace(state.libraryId);
+  }
 }
 
 function codeIsPinned() {
@@ -1708,24 +2096,42 @@ function codeIsPinned() {
   return el.scrollHeight - el.scrollTop - el.clientHeight < 30;
 }
 
+function appendRawTrace(text) {
+  const chunk = typeof text === 'string' ? text : String(text ?? '');
+  if (!chunk) return;
+  state.rawTrace += chunk;
+  if (state.rawTrace.length > MAX_CODE_CHARS) {
+    state.rawTrace = state.rawTrace.slice(-MAX_CODE_CHARS);
+    state.rawTraceTruncated = true;
+  }
+  state.traceReady = true;
+  if (!state.rawTraceId) state.rawTraceId = state.libraryId || state.jobId || 'live';
+  if (state.sourceTab === 'trace') updateCodeMeta();
+}
+
 function appendCode(text) {
   const chunk = typeof text === 'string' ? text : String(text ?? '');
   if (!chunk) return;
-  const pinned = codeIsPinned();
+  const pinned = state.sourceTab === 'trace' ? codeIsPinned() : false;
   state.code += chunk;
+  let capped = false;
 
   if (state.code.length > MAX_CODE_CHARS) {
     state.code = state.code.slice(-MAX_CODE_CHARS);
     state.codeChars = state.code.length;
     state.codeTruncated = true;
-    dom.codePane.textContent = state.code;
+    capped = true;
   } else {
-    dom.codePane.appendChild(document.createTextNode(chunk));
     state.codeChars = state.code.length;
   }
 
+  if (state.sourceTab === 'trace') {
+    if (capped || state.rawTraceTruncated) dom.codePane.textContent = state.rawTrace;
+    else dom.codePane.appendChild(document.createTextNode(chunk));
+    if (pinned) dom.sourceScroll.scrollTop = dom.sourceScroll.scrollHeight;
+  }
+
   updateCodeMeta();
-  if (pinned) dom.sourceScroll.scrollTop = dom.sourceScroll.scrollHeight;
 }
 
 function resetTimeline() {
@@ -1737,6 +2143,28 @@ function resetTimeline() {
     if (time) time.textContent = '—';
   }
   dom.timelineMeta.textContent = 'idle';
+}
+
+/**
+ * Restore saved phase durations onto the four rows. Missing phases get "—";
+ * no duration is ever derived from the total. Older sessions without a
+ * phases block still read as completed, just without per-phase timings.
+ */
+function restoreTimeline(stats, elapsed, attempts = 1) {
+  state.activePhase = '';
+  state.phaseStartedAt = 0;
+  const phases = sessionPhases(stats);
+  for (const row of timelineRows) {
+    row.classList.remove('is-active', 'is-error');
+    row.classList.add('is-done');
+    const time = row.querySelector('.tl-time');
+    if (!time) continue;
+    const value = phases ? phases[row.getAttribute('data-phase')] : null;
+    time.textContent = value === null || value === undefined ? '—' : fmt.duration(value);
+  }
+  dom.timelineMeta.textContent = `${
+    attempts > 1 ? 'final attempt' : 'restored'
+  } · ${fmt.duration(elapsed)}`;
 }
 
 function enterPhase(name) {
@@ -1815,6 +2243,15 @@ function addWarning(message, options = {}) {
   state.warnings.push(text);
   renderWarnings();
   if (options.toast !== false) toast('warn', text);
+}
+
+/** Read-only params line under the stat grid; empty for live/unsaved traces. */
+function renderSessionMeta(item) {
+  if (!dom.sessionMeta) return;
+  const line = sessionMetaLine(item);
+  dom.sessionMeta.textContent = line;
+  dom.sessionMeta.title = line;
+  dom.sessionMeta.hidden = !line;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1923,6 +2360,8 @@ function resetOutputForRun() {
   state.truncated = false;
   state.model = null;
   state.finalSvg = '';
+  state.draftSvg = '';
+  state.attempts = 1;
   state.libraryId = '';
   state.warnings = [];
   state.activePhase = '';
@@ -1936,7 +2375,12 @@ function resetOutputForRun() {
   resetStatsUI();
   resetTimeline();
   renderWarnings();
+  renderSessionMeta(null);
   prepareFreshCanvas();
+
+  // A live run streams its raw model text into the Trace view by default.
+  state.traceReady = true;
+  setSourceTab('trace');
 
   if (state.demo) {
     if (state.demoSourceUrl) showUnderlay(state.demoSourceUrl);
@@ -1961,6 +2405,27 @@ function resetOutputForRun() {
   updateCanvasMeta();
   syncEmptyState();
   updateControls();
+}
+
+/**
+ * A loop retry restarts generation inside the same job. Clear the previous
+ * attempt's artwork, code, and stats while keeping the job id and clock.
+ */
+function resetAttemptForRetry() {
+  state.pendingOps.length = 0;
+  state.frameScheduled = false;
+  state.firstTokenAt = 0;
+  state.serverNodes = 0;
+  state.viewBox = '';
+  state.stats = { tokens: 0, tps: 0, bytes: 0, ttft: null, elements: 0 };
+  if (live) live.reset();
+  state.viewBox = live ? live.viewBox || '' : '';
+  resetCodePane();
+  resetStatsUI();
+  state.traceReady = true;
+  setSourceTab('trace');
+  setProgress(0);
+  updateCanvasMeta();
 }
 
 function prettyErrorCode(code) {
@@ -2058,6 +2523,11 @@ async function startJob({ demo = false } = {}) {
 
   const params = readParams();
   if (!params) return;
+  state.params = {
+    temperature: params.temperature,
+    max_tokens: params.max_tokens,
+    seed: params.seed,
+  };
 
   if (demo) clearLoadedTraceView();
   clearCompleteFlash();
@@ -2269,8 +2739,17 @@ function handleEvent(event) {
     case 'code': {
       if (typeof event.text === 'string' && event.text) {
         markFirstToken();
+        appendRawTrace(event.text);
         appendCode(event.text);
       }
+      break;
+    }
+
+    case 'retry': {
+      // The server emits the explanatory ``warning`` immediately before this
+      // event (and stores it in the job meta), so adding a second warning here
+      // would duplicate the toast and the warning list.
+      resetAttemptForRetry();
       break;
     }
 
@@ -2322,6 +2801,11 @@ function handleDone(event) {
       : state.stats.ttft;
   state.stats.elements = num(stats.nodes, state.stats.elements);
   state.elapsed = num(stats.elapsed, state.elapsed);
+  const attempts = num(stats.attempts, 1);
+  const retryClause = attempts > 1 ? ' · retried after a loop' : '';
+  const savedClause = state.libraryId ? ' · saved to Sessions' : '';
+  const doneAnnouncement = (payload) =>
+    `${terminalAnnouncement(payload)}${attempts > 1 ? ' Retried after a repetition loop.' : ''}`;
 
   const svgText = typeof event.svg === 'string' ? event.svg : '';
   let authoritativePainted = false;
@@ -2350,7 +2834,35 @@ function handleDone(event) {
     if (!serialized) addWarning('The server finished without an SVG document.', { toast: false });
   }
 
+  // One basis for the inspector/footer: the final SVG, not the raw stream.
+  const artifact = artifactTelemetry(state.finalSvg);
+  state.stats.bytes = artifact.bytes;
+  state.stats.elements = artifact.elements;
+  state.attempts = attempts;
+  state.draftSvg = '';
+
   if (state.libraryId === '' && event.library_id) state.libraryId = String(event.library_id);
+
+  // Keep the raw stream attached to the saved session, then show the repaired
+  // SVG by default while keeping the Trace tab one click away.
+  if (state.libraryId && state.rawTrace) {
+    cacheTrace(String(state.libraryId), state.rawTrace);
+    state.rawTraceId = String(state.libraryId);
+  }
+  state.traceReady = Boolean(state.rawTrace);
+  setSourceTab('svg');
+  if (state.libraryId) {
+    renderSessionMeta({
+      id: state.libraryId,
+      params: state.params,
+      stats: {
+        attempts,
+        attempts_detail: Array.isArray(stats.attempts_detail)
+          ? stats.attempts_detail
+          : [],
+      },
+    });
+  }
 
   if (Array.isArray(event.warnings)) {
     for (const warning of event.warnings) addWarning(warning, { toast: false });
@@ -2375,7 +2887,7 @@ function handleDone(event) {
   flashComplete();
 
   finishTimeline('done');
-  setPhase('Complete');
+  setPhase(state.truncated ? 'Partial' : 'Complete');
   dom.elapsedLabel.textContent = fmt.clock(state.elapsed || 0);
   dom.jobIdLabel.textContent = state.jobShort || 'complete';
   dom.stage.classList.remove('is-running');
@@ -2393,20 +2905,20 @@ function handleDone(event) {
   if (state.invalid) {
     toast(
       'warn',
-      'Trace finished, but the SVG failed validation. The returned document is on the canvas.',
+      `Trace finished, but the SVG failed validation. The returned document is on the canvas${retryClause}.`,
       '',
       { silent: true },
     );
-    announce(terminalAnnouncement({ type: 'done', invalid: true }));
+    announce(doneAnnouncement({ type: 'done', invalid: true }));
   } else if (state.truncated) {
     toast(
       'warn',
-      `Trace complete — ${fmt.duration(state.elapsed)} · ${fmt.number(state.stats.tokens)} tokens. Output ended early; the partial SVG is kept.`,
+      `Trace complete — ${fmt.duration(state.elapsed)} · ${fmt.number(state.stats.tokens)} tokens. Output ended early; the partial SVG is kept${retryClause}${savedClause}.`,
       'Partial trace',
       { silent: true },
     );
     announce(
-      terminalAnnouncement({
+      doneAnnouncement({
         type: 'done',
         truncated: true,
         tokens: state.stats.tokens,
@@ -2416,12 +2928,12 @@ function handleDone(event) {
   } else {
     toast(
       'success',
-      `Trace complete — ${fmt.duration(state.elapsed)} · ${fmt.number(state.stats.tokens)} tokens.`,
+      `Trace complete — ${fmt.duration(state.elapsed)} · ${fmt.number(state.stats.tokens)} tokens${retryClause}${savedClause}.`,
       '',
       { silent: true },
     );
     announce(
-      terminalAnnouncement({
+      doneAnnouncement({
         type: 'done',
         tokens: state.stats.tokens,
         elapsed: state.elapsed,
@@ -2434,6 +2946,9 @@ function handleDone(event) {
   if (state.libraryId) {
     state.libraryCount = nextLibraryCount(state.libraryCount, state.library, state.libraryId);
     setLibraryCount(state.libraryCount);
+    // Re-render now so the just-completed session is marked current; the
+    // refresh below reconciles the count and the full card payload.
+    renderLibrary();
   }
   refreshLibrary({ silent: true });
 }
@@ -2469,6 +2984,7 @@ function handleCancelled(event) {
   state.terminalType = 'cancelled';
   state.errorActive = false;
   state.elapsed = num(event && event.elapsed, state.elapsed);
+  captureCancelledDraft();
 
   finishTimeline('cancelled');
   setPhase('Cancelled');
@@ -2478,9 +2994,14 @@ function handleCancelled(event) {
   dom.stage.classList.remove('is-complete');
   dom.elapsedLabel.textContent = fmt.clock(state.elapsed || 0);
   updateCanvasMeta();
+  updateControls();
   syncEmptyState();
   notifyCancelled();
-  announce(terminalAnnouncement({ type: 'cancelled', hasFrame: Boolean(state.finalSvg || state.stats.elements) }));
+  announce(
+    state.draftSvg || state.finalSvg
+      ? 'Trace cancelled — draft kept on canvas, not saved to Sessions. Download or copy it before reloading.'
+      : 'Trace cancelled.',
+  );
 }
 
 function handleLocalCancel() {
@@ -2492,6 +3013,7 @@ function handleLocalCancel() {
   state.terminal = true;
   state.terminalType = 'cancelled';
   state.errorActive = false;
+  captureCancelledDraft();
   finishTimeline('cancelled');
   setPhase('Cancelled');
   dom.timelineMeta.textContent = 'cancelled';
@@ -2499,21 +3021,38 @@ function handleLocalCancel() {
   dom.tracingTag.hidden = true;
   dom.stage.classList.remove('is-complete');
   updateCanvasMeta();
+  updateControls();
   syncEmptyState();
   notifyCancelled();
-  announce(terminalAnnouncement({ type: 'cancelled', hasFrame: Boolean(state.finalSvg || state.stats.elements) }));
+  announce(
+    state.draftSvg || state.finalSvg
+      ? 'Trace cancelled — draft kept on canvas, not saved to Sessions. Download or copy it before reloading.'
+      : 'Trace cancelled.',
+  );
   finalizeRun();
+}
+
+function captureCancelledDraft() {
+  if (state.finalSvg || state.draftSvg) return;
+  if (!state.stats.elements) return;
+  try {
+    const serialized = serializeStage();
+    if (serialized && serialized.trim()) state.draftSvg = serialized;
+  } catch {
+    /* keep the canvas; a draft is best-effort */
+  }
 }
 
 function notifyCancelled() {
   if (state.cancelNotified) return;
   state.cancelNotified = true;
+  const hasDraft = Boolean(state.draftSvg || state.finalSvg);
   toast(
     'info',
-    state.stats.elements > 0 || state.finalSvg
-      ? 'Trace cancelled — the last painted frame is kept.'
+    hasDraft
+      ? 'Trace cancelled — draft kept on canvas (not saved; download or copy it before reloading).'
       : 'Trace cancelled.',
-    '',
+    'Draft',
     { silent: true },
   );
 }
@@ -3462,53 +4001,105 @@ function setLibraryCount(count) {
   const n = Math.max(0, Math.round(num(count, 0)));
   state.libraryCount = n;
   dom.libraryCount.textContent = fmt.number(n);
-  dom.libraryCount.setAttribute('aria-label', `${n} saved trace${n === 1 ? '' : 's'}`);
+  dom.libraryCount.setAttribute('aria-hidden', 'true');
+  dom.libraryBtn.setAttribute(
+    'aria-label',
+    `Session history, ${fmt.number(n)} session${n === 1 ? '' : 's'}`,
+  );
+}
+
+function libraryIsModal() {
+  return window.matchMedia('(max-width: 760px)').matches;
+}
+
+function setLibraryBackgroundInert(inert) {
+  for (const selector of ['header.topbar', 'main.workspace', '.toasts']) {
+    const el = document.querySelector(selector);
+    if (!el) continue;
+    if (inert) el.setAttribute('inert', '');
+    else el.removeAttribute('inert');
+  }
 }
 
 function setLibraryOpen(open, { restoreFocus = true } = {}) {
   const wasOpen = state.libraryOpen;
+  const modal = libraryIsModal();
   state.libraryOpen = Boolean(open);
   dom.library.hidden = !state.libraryOpen;
   document.body.classList.toggle('library-open', state.libraryOpen);
   dom.libraryBtn.setAttribute('aria-expanded', String(state.libraryOpen));
   if (state.libraryOpen) {
+    if (modal) {
+      dom.library.setAttribute('role', 'dialog');
+      dom.library.setAttribute('aria-modal', 'true');
+      dom.library.setAttribute('aria-labelledby', 'libraryTitle');
+      setLibraryBackgroundInert(true);
+    } else {
+      dom.library.removeAttribute('role');
+      dom.library.removeAttribute('aria-modal');
+      dom.library.removeAttribute('aria-labelledby');
+      setLibraryBackgroundInert(false);
+    }
     setInspectorOpen(false, { focus: false, restoreFocus: false });
     setRailOpen(false, { focus: false, restoreFocus: false });
     refreshLibrary();
     // The panel appears before its cards finish loading; land keyboard focus
     // on the stable close control so the library is immediately usable.
     dom.closeLibrary.focus();
-  } else if (wasOpen && restoreFocus) {
-    const active = document.activeElement;
-    if (!active || active === document.body || dom.library.contains(active)) {
-      dom.libraryBtn.focus();
+  } else {
+    dom.library.removeAttribute('role');
+    dom.library.removeAttribute('aria-modal');
+    dom.library.removeAttribute('aria-labelledby');
+    setLibraryBackgroundInert(false);
+    if (wasOpen && restoreFocus) {
+      const active = document.activeElement;
+      if (modal || !active || active === document.body || dom.library.contains(active)) {
+        dom.libraryBtn.focus();
+      }
     }
   }
 }
 
 function renderLibrary() {
+  const active = document.activeElement;
+  const focusedCard =
+    active && dom.library.contains(active) && active.closest
+      ? active.closest('li.lib-card')
+      : null;
+  const focusedId = focusedCard ? focusedCard.dataset.id : '';
+  const focusedDelete = Boolean(
+    active && active.classList && active.classList.contains('lib-delete'),
+  );
   dom.libraryList.replaceChildren();
   const items = state.library;
   dom.libraryEmpty.hidden = items.length > 0;
   dom.libraryEmpty.textContent =
     state.libraryLoading
-      ? 'Loading traces…'
+      ? 'Loading sessions…'
       : items.length
         ? ''
-        : 'No traces yet. Finished traces land here automatically.';
+        : 'No sessions yet. Finished traces land here automatically.';
   dom.librarySub.textContent = items.length
-    ? `${fmt.number(items.length)} trace${items.length === 1 ? '' : 's'} · newest first`
-    : 'recent traces';
+    ? `${fmt.number(items.length)} session${items.length === 1 ? '' : 's'} · newest first`
+    : 'session history';
 
+  const currentId = String(state.libraryId || '');
   for (const item of items) {
+    const id = String(item.id || '');
+    const current = currentId !== '' && id === currentId;
     const li = document.createElement('li');
     li.className = 'lib-card';
-    li.dataset.id = String(item.id || '');
+    li.dataset.id = id;
+    if (current) li.classList.add('is-current');
 
     const open = document.createElement('button');
     open.type = 'button';
     open.className = 'lib-open';
-    open.setAttribute('aria-label', libraryOpenLabel(item));
+    open.setAttribute(
+      'aria-label',
+      current ? `${libraryOpenLabel(item)} (currently viewing)` : libraryOpenLabel(item),
+    );
+    if (current) open.setAttribute('aria-current', 'true');
 
     const thumb = document.createElement('span');
     thumb.className = 'lib-thumb';
@@ -3529,6 +4120,12 @@ function renderLibrary() {
     badge.title = badgeInfo.title;
     badge.setAttribute('aria-label', badgeInfo.title);
     thumb.append(img, badge);
+    if (current) {
+      const viewing = document.createElement('span');
+      viewing.className = 'lib-viewing';
+      viewing.textContent = 'VIEWING';
+      thumb.append(viewing);
+    }
 
     const meta = document.createElement('span');
     meta.className = 'lib-meta';
@@ -3536,9 +4133,7 @@ function renderLibrary() {
     time.textContent = formatRelativeTime(item.created);
     const tokens = document.createElement('span');
     tokens.className = 'lib-tokens';
-    tokens.textContent = Number.isFinite(Number(item.tokens))
-      ? `${fmt.number(item.tokens)} tok`
-      : '— tok';
+    tokens.textContent = sessionCardMeta(item);
     meta.append(time, tokens);
 
     const model = document.createElement('span');
@@ -3567,6 +4162,14 @@ function renderLibrary() {
     li.append(open, del);
     dom.libraryList.append(li);
   }
+
+  if (focusedId && state.libraryOpen) {
+    const card = dom.libraryList.querySelector(`li.lib-card[data-id="${focusedId}"]`);
+    const target = card
+      ? card.querySelector(focusedDelete ? '.lib-delete' : '.lib-open')
+      : null;
+    if (target) target.focus({ preventScroll: true });
+  }
 }
 
 async function refreshLibrary({ silent = false } = {}) {
@@ -3574,7 +4177,7 @@ async function refreshLibrary({ silent = false } = {}) {
   state.libraryLoading = true;
   if (!silent) {
     dom.libraryEmpty.hidden = false;
-    dom.libraryEmpty.textContent = 'Loading traces…';
+    dom.libraryEmpty.textContent = 'Loading sessions…';
     dom.libraryList.replaceChildren();
   }
   try {
@@ -3595,10 +4198,10 @@ async function refreshLibrary({ silent = false } = {}) {
     dom.libraryList.replaceChildren();
     dom.libraryEmpty.hidden = false;
     dom.libraryEmpty.textContent = state.online
-      ? 'Could not load the library.'
+      ? 'Could not load sessions.'
       : "Couldn't reach the studio server.";
     dom.librarySub.textContent = 'unavailable';
-    if (!silent) toast('error', 'The trace library could not be loaded.');
+    if (!silent) toast('error', 'The session history could not be loaded.');
   }
 }
 
@@ -3645,7 +4248,7 @@ async function fetchLibrarySource(item, token) {
 
 async function loadLibraryItem(item, button) {
   if (state.running) {
-    toast('warn', 'Cancel the current trace before loading a saved one.');
+    toast('warn', 'Cancel the current trace before restoring a session.');
     return;
   }
   if (!item || !item.id) return;
@@ -3670,6 +4273,16 @@ async function loadLibraryItem(item, button) {
     const root = parseSvgText(text);
     if (state.loadedSourceSeq !== sourceToken) return;
 
+    const id = String(item.id);
+    const elementCount = countElements(root);
+    const restored = sessionStats(item, {
+      elements: elementCount,
+      bytes: new TextEncoder().encode(text).length,
+    });
+    const cachedTrace = state.traceCache.get(id);
+    const artifact = artifactTelemetry(text);
+
+    resetCodePane();
     state.pendingOps.length = 0;
     state.frameScheduled = false;
     state.outputResetForRun = false;
@@ -3682,35 +4295,46 @@ async function loadLibraryItem(item, button) {
     state.firstTokenAt = 0;
     state.activePhase = '';
     state.phaseStartedAt = 0;
-    state.truncated = item.truncated === true;
+    state.truncated = isTruncatedDone(item);
     state.model = item.model && typeof item.model === 'object' ? item.model : null;
     state.backend = item.backend ? String(item.backend) : state.backend;
     clearCompleteFlash();
     fadeOutUnderlay();
     stopClock();
-    state.jobId = String(item.id);
+    state.jobId = id;
     state.jobShort = state.jobId.slice(0, 8);
-    state.libraryId = String(item.id);
+    state.libraryId = id;
     state.finalSvg = text;
+    state.draftSvg = '';
+    state.params = item.params && typeof item.params === 'object' ? item.params : null;
     state.validated = item.valid !== false;
     state.invalid = item.valid === false;
-    state.warnings = [];
-    state.serverNodes = countElements(root);
+    state.warnings = Array.isArray(item.warnings)
+      ? item.warnings.map((warning) => String(warning)).filter(Boolean)
+      : [];
+    state.serverNodes = elementCount;
     state.stats = {
-      tokens: num(item.tokens, 0),
-      tps: 0,
-      bytes: new TextEncoder().encode(text).length,
-      ttft: null,
-      elements: countElements(root),
+      tokens: restored.tokens,
+      tps: restored.tps,
+      bytes: artifact.bytes,
+      ttft: restored.ttft,
+      elements: artifact.elements,
     };
+    state.attempts = restored.attempts;
+    state.elapsed = restored.elapsed;
+    state.rawTrace = typeof cachedTrace === 'string' ? cachedTrace : '';
+    state.rawTraceId = state.rawTrace ? id : '';
+    state.rawTraceTruncated = false;
+    state.traceReady =
+      item.has_trace !== false && (Boolean(state.rawTrace) || restored.tokens > 0);
 
+    applyRestoredParams(item);
     swapStageRoot(root);
     setCode(text);
-    resetTimeline();
-    finishTimeline('done');
-    dom.timelineMeta.textContent = 'library';
-    setPhase('Library');
-    dom.elapsedLabel.textContent = fmt.clock(num(item.duration, 0));
+    setSourceTab('svg');
+    restoreTimeline(item.stats, restored.elapsed, restored.attempts);
+    setPhase(state.truncated ? 'Partial' : 'Sessions');
+    dom.elapsedLabel.textContent = fmt.clock(restored.elapsed);
     dom.jobIdLabel.textContent = state.jobShort;
     dom.stage.classList.remove('is-running', 'is-complete');
     dom.stage.setAttribute('aria-busy', 'false');
@@ -3718,11 +4342,15 @@ async function loadLibraryItem(item, button) {
     dom.tracingTag.hidden = true;
     dom.emptyState.hidden = true;
     renderBackendStat();
+    renderSessionMeta(item);
     setProgress(0);
     if (state.invalid) {
       addWarning('This saved trace is marked invalid.', { toast: false });
     }
-    if (state.truncated) {
+    const hasPartialWarning = state.warnings.some((message) =>
+      /ended before <\/svg>|partial|auto-closed/i.test(message),
+    );
+    if (state.truncated && !hasPartialWarning) {
       addWarning(
         'This saved trace is partial — the model stopped before closing the SVG.',
         { toast: false },
@@ -3733,6 +4361,7 @@ async function loadLibraryItem(item, button) {
     updateCanvasMeta();
     updateControls();
     renderStatus();
+    renderLibrary();
 
     // The source swap is best-effort: a trace without a saved input still
     // loads and the rail is labelled "Input for the next run".
@@ -3747,14 +4376,33 @@ async function loadLibraryItem(item, button) {
     }
 
     if (state.loadedSourceSeq !== sourceToken) return;
-    toast('success', 'Saved trace loaded onto the canvas.');
-    announce('Saved trace loaded onto the canvas.');
-    if (window.matchMedia('(max-width: 760px)').matches) setLibraryOpen(false);
+    if (state.truncated) {
+      toast(
+        'warn',
+        'Session restored — partial output; the model stopped before closing the SVG.',
+        'Partial',
+        { silent: true },
+      );
+      announce(
+        'Session restored — partial output; the model stopped before closing the SVG.',
+      );
+    } else {
+      toast('success', 'Session restored onto the canvas.', '', { silent: true });
+      announce('Session restored onto the canvas.');
+    }
+    if (window.matchMedia('(max-width: 760px)').matches) {
+      setLibraryOpen(false);
+    } else if (state.libraryOpen) {
+      const restoredCard = dom.libraryList.querySelector(
+        `li.lib-card[data-id="${id}"] .lib-open`,
+      );
+      if (restoredCard) restoredCard.focus({ preventScroll: false });
+    }
   } catch (error) {
     if (state.loadedSourceSeq === sourceToken) {
       clearLoadedTraceView();
       updateFileUI();
-      toast('error', error && error.message ? error.message : 'Could not load that trace.');
+      toast('error', error && error.message ? error.message : 'Could not restore that session.');
     }
   } finally {
     if (button) button.disabled = false;
@@ -3764,10 +4412,10 @@ async function loadLibraryItem(item, button) {
 async function deleteLibraryItem(item) {
   if (!item || !item.id) return;
   const ok = await askConfirm({
-    kicker: 'Delete trace',
-    title: 'Remove this trace?',
+    kicker: 'Delete session',
+    title: 'Remove this session?',
     copy: deleteTraceCopy(item),
-    confirm: 'Delete',
+    confirm: 'Delete session',
   });
   if (!ok) return;
   try {
@@ -3777,12 +4425,30 @@ async function deleteLibraryItem(item) {
       headers: { Accept: 'application/json' },
     });
     if (!res.ok) throw new Error(`The server returned ${res.status}.`);
+    const wasCurrent = String(state.libraryId) === String(item.id);
+    const index = state.library.findIndex((entry) => entry.id === item.id);
     state.library = state.library.filter((entry) => entry.id !== item.id);
     setLibraryCount(state.library.length);
+    if (wasCurrent) {
+      clearLoadedTraceView();
+      clearOutput();
+      releaseLoadedSource();
+      updateFileUI();
+      updateCanvasMeta();
+    }
     renderLibrary();
-    toast('success', 'Trace deleted from the library.');
+    if (state.libraryOpen) {
+      const nextItem = state.library[Math.min(index, state.library.length - 1)];
+      const target = nextItem
+        ? dom.libraryList.querySelector(
+            `li.lib-card[data-id="${nextItem.id}"] .lib-open`,
+          )
+        : dom.closeLibrary;
+      if (target) target.focus({ preventScroll: false });
+    }
+    toast('success', wasCurrent ? 'Session deleted. Canvas cleared.' : 'Session deleted.');
   } catch {
-    toast('error', 'That trace could not be deleted.');
+    toast('error', 'That session could not be deleted.');
   }
 }
 
@@ -3793,7 +4459,7 @@ function askConfirm({ kicker, title, copy, confirm }) {
   }
   if (dom.confirmDialog.open) return Promise.resolve(false);
 
-  dom.confirmKicker.textContent = kicker || 'Delete trace';
+  dom.confirmKicker.textContent = kicker || 'Delete session';
   dom.confirmTitle.textContent = title || 'Are you sure?';
   dom.confirmCopy.textContent = copy || '';
   dom.confirmDelete.textContent = confirm || 'Confirm';
@@ -3834,33 +4500,147 @@ function downloadBaseName() {
   return `vixel-${state.jobShort || stamp}`;
 }
 
+/** Canvas size in user units, read from the final SVG's root. */
+function svgCanvasSize(root) {
+  const viewBox = String(root.getAttribute('viewBox') || '')
+    .trim()
+    .split(/[\s,]+/)
+    .map(Number);
+  if (
+    viewBox.length === 4 &&
+    viewBox.every(Number.isFinite) &&
+    viewBox[2] > 0 &&
+    viewBox[3] > 0
+  ) {
+    return { x: viewBox[0], y: viewBox[1], width: viewBox[2], height: viewBox[3] };
+  }
+  const width = Number(root.getAttribute('width'));
+  const height = Number(root.getAttribute('height'));
+  if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+    return { x: 0, y: 0, width, height };
+  }
+  return { x: 0, y: 0, width: 1024, height: 1024 };
+}
+
+/**
+ * Render the SVG offscreen just long enough to measure its content bounds.
+ * getBBox() needs a node attached to the document in Chromium.
+ */
+function measureSvgContent(root) {
+  const host = document.createElement('div');
+  host.setAttribute('aria-hidden', 'true');
+  host.style.position = 'fixed';
+  host.style.left = '-100000px';
+  host.style.top = '0';
+  host.style.width = '1024px';
+  host.style.height = '1024px';
+  host.style.overflow = 'hidden';
+  host.style.pointerEvents = 'none';
+  try {
+    host.append(root);
+    document.body.append(host);
+    const bbox = root.getBBox();
+    if (
+      !bbox ||
+      ![bbox.x, bbox.y, bbox.width, bbox.height].every(Number.isFinite) ||
+      bbox.width <= 0 ||
+      bbox.height <= 0
+    ) {
+      return null;
+    }
+    return { x: bbox.x, y: bbox.y, width: bbox.width, height: bbox.height };
+  } catch {
+    return null;
+  } finally {
+    host.remove();
+  }
+}
+
+/** The crop for a download, or null to export the full canvas unchanged. */
+function cropExportPlan(svgText) {
+  if (!dom.cropMargins || !dom.cropMargins.checked) return null;
+  try {
+    const root = parseSvgText(svgText);
+    const canvas = svgCanvasSize(root);
+    // cropViewBox() works in a 0-origin canvas; anything else is left alone.
+    if (canvas.x !== 0 || canvas.y !== 0) return null;
+    const content = measureSvgContent(root);
+    if (!content) return null;
+    const crop = cropViewBox(content, canvas);
+    return crop ? { root, crop } : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatCropEdge(value) {
+  return String(Number(Number(value).toFixed(2)));
+}
+
+function formatCropViewBox(crop) {
+  return [crop.x, crop.y, crop.width, crop.height].map(formatCropEdge).join(' ');
+}
+
+function exportSvgDocument(svgText) {
+  const source = String(svgText || '');
+  if (!source) return { svg: '', cropped: false };
+  const plan = cropExportPlan(source);
+  if (!plan) return { svg: source, cropped: false };
+  try {
+    plan.root.setAttribute('viewBox', formatCropViewBox(plan.crop));
+    plan.root.setAttribute('width', formatCropEdge(plan.crop.width));
+    plan.root.setAttribute('height', formatCropEdge(plan.crop.height));
+    if (!plan.root.getAttribute('xmlns')) plan.root.setAttribute('xmlns', NS);
+    return { svg: new XMLSerializer().serializeToString(plan.root), cropped: true };
+  } catch {
+    return { svg: source, cropped: false };
+  }
+}
+
 function downloadSvg() {
-  if (!state.finalSvg) {
+  const sourceText = state.finalSvg || state.draftSvg;
+  if (!sourceText) {
     toast('warn', 'Nothing to download yet. Finish a trace first.');
     return;
   }
+  const draft = !state.finalSvg && Boolean(state.draftSvg);
+  const { svg, cropped } = exportSvgDocument(sourceText);
   downloadBlob(
-    new Blob([state.finalSvg], { type: 'image/svg+xml;charset=utf-8' }),
-    `${downloadBaseName()}.svg`,
+    new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }),
+    `${downloadBaseName()}${draft ? '-draft' : ''}.svg`,
   );
   toast(
-    state.truncated ? 'warn' : 'success',
-    downloadNotice({ truncated: state.truncated, format: 'SVG' }),
+    state.truncated || draft ? 'warn' : 'success',
+    draft
+      ? `Draft SVG${cropped ? ' (cropped)' : ''} downloaded — not saved to Sessions.`
+      : downloadNotice({ truncated: state.truncated, format: 'SVG', cropped }),
   );
 }
 
 async function downloadPng() {
-  if (!state.finalSvg) {
+  const sourceText = state.finalSvg || state.draftSvg;
+  if (!sourceText) {
     toast('warn', 'Nothing to export yet. Finish a trace first.');
     return;
   }
+  const draft = !state.finalSvg && Boolean(state.draftSvg);
   dom.downloadPngBtn.disabled = true;
   dom.downloadPngBtn.setAttribute('aria-busy', 'true');
   let blobUrl = '';
   try {
-    const root = parseSvgText(state.finalSvg);
-    root.setAttribute('width', '2048');
-    root.setAttribute('height', '2048');
+    const plan = cropExportPlan(sourceText);
+    const root = plan ? plan.root : parseSvgText(sourceText);
+    let outWidth = 2048;
+    let outHeight = 2048;
+    if (plan) {
+      const longEdge = Math.max(plan.crop.width, plan.crop.height);
+      const scale = 2048 / longEdge;
+      outWidth = Math.max(1, Math.round(plan.crop.width * scale));
+      outHeight = Math.max(1, Math.round(plan.crop.height * scale));
+      root.setAttribute('viewBox', formatCropViewBox(plan.crop));
+    }
+    root.setAttribute('width', String(outWidth));
+    root.setAttribute('height', String(outHeight));
     if (!root.getAttribute('xmlns')) root.setAttribute('xmlns', NS);
     const xml = new XMLSerializer().serializeToString(root);
     blobUrl = URL.createObjectURL(new Blob([xml], { type: 'image/svg+xml;charset=utf-8' }));
@@ -3873,13 +4653,13 @@ async function downloadPng() {
     });
 
     const canvas = document.createElement('canvas');
-    canvas.width = 2048;
-    canvas.height = 2048;
+    canvas.width = outWidth;
+    canvas.height = outHeight;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D is unavailable in this browser.');
     ctx.fillStyle = '#f4f0e6';
-    ctx.fillRect(0, 0, 2048, 2048);
-    ctx.drawImage(img, 0, 0, 2048, 2048);
+    ctx.fillRect(0, 0, outWidth, outHeight);
+    ctx.drawImage(img, 0, 0, outWidth, outHeight);
 
     const pngBlob = await new Promise((resolve, reject) => {
       canvas.toBlob((blob) => {
@@ -3887,13 +4667,22 @@ async function downloadPng() {
         else reject(new Error('PNG encoding failed.'));
       }, 'image/png');
     });
-    downloadBlob(pngBlob, `${downloadBaseName()}.png`);
-    toast(
-      state.truncated ? 'warn' : 'success',
-      state.truncated
-        ? downloadNotice({ truncated: true, format: 'PNG' })
-        : 'PNG exported at 2048 × 2048 on paper.',
-    );
+    downloadBlob(pngBlob, `${downloadBaseName()}${draft ? '-draft' : ''}.png`);
+    if (draft) {
+      toast(
+        'warn',
+        `Draft PNG${plan ? ' (cropped)' : ''} downloaded — not saved to Sessions.`,
+      );
+    } else {
+      toast(
+        state.truncated ? 'warn' : 'success',
+        state.truncated
+          ? downloadNotice({ truncated: true, format: 'PNG', cropped: Boolean(plan) })
+          : plan
+            ? `PNG (cropped) exported at ${outWidth} × ${outHeight} on paper.`
+            : 'PNG exported at 2048 × 2048 on paper.',
+      );
+    }
   } catch (error) {
     toast('error', error && error.message ? error.message : 'PNG export failed.');
   } finally {
@@ -4156,6 +4945,21 @@ function bindEvents() {
   });
   dom.traceBtn.addEventListener('click', () => startJob());
   dom.cancelBtn.addEventListener('click', cancelJob);
+  if (dom.stageCancelBtn) {
+    dom.stageCancelBtn.addEventListener('click', cancelJob);
+  }
+  if (dom.traceJumpBtn) {
+    dom.traceJumpBtn.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      dom.sourceScroll.scrollTop = dom.sourceScroll.scrollHeight;
+    });
+  }
+  for (const control of [dom.tempRange, dom.maxTokens, dom.customTokens, dom.seed]) {
+    if (!control) continue;
+    control.addEventListener('input', clearGenerationNote);
+    control.addEventListener('change', clearGenerationNote);
+  }
   dom.demoBtn.addEventListener('click', () => startJob({ demo: true }));
   dom.emptyDemoBtn.addEventListener('click', () => startJob({ demo: true }));
   if (dom.emptyChooseBtn) {
@@ -4199,24 +5003,88 @@ function bindEvents() {
 
   dom.downloadSvgBtn.addEventListener('click', downloadSvg);
   dom.downloadPngBtn.addEventListener('click', downloadPng);
+  if (dom.cropMargins) {
+    dom.cropMargins.addEventListener('change', persistCropPreference);
+  }
   dom.copyBtn.addEventListener('click', () => {
-    copyText(state.finalSvg || state.code, 'SVG copied to clipboard.');
+    const sourceText = state.finalSvg || state.draftSvg;
+    if (!sourceText) {
+      toast('warn', 'Nothing to copy yet. Finish a trace first.');
+      return;
+    }
+    const { svg, cropped } = exportSvgDocument(sourceText);
+    const draft = !state.finalSvg && Boolean(state.draftSvg);
+    copyText(
+      svg,
+      draft
+        ? `Draft SVG${cropped ? ' (cropped)' : ''} copied to clipboard.`
+        : `SVG${cropped ? ' (cropped)' : ''} copied to clipboard.`,
+    );
+  });
+  dom.svgTab.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setSourceTab('svg');
+  });
+  dom.traceTab.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setSourceTab('trace');
+  });
+  dom.sourceTabs.addEventListener('keydown', (event) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    const tabs = [dom.svgTab, dom.traceTab].filter((tab) => !tab.hidden && !tab.disabled);
+    if (!tabs.length) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const index = tabs.indexOf(document.activeElement);
+    const last = tabs.length - 1;
+    let next = index < 0 ? 0 : index;
+    if (event.key === 'ArrowRight') next = index < 0 ? 0 : (index + 1) % tabs.length;
+    else if (event.key === 'ArrowLeft') next = index < 0 ? last : (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = last;
+    setSourceTab(tabs[next] === dom.traceTab ? 'trace' : 'svg', { focus: true });
   });
   dom.copySourceBtn.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
-    copyText(state.code, 'SVG source copied to clipboard.');
+    const isTrace = state.sourceTab === 'trace';
+    copyText(
+      isTrace ? state.rawTrace : state.finalSvg,
+      isTrace ? 'Raw token trace copied to clipboard.' : 'SVG source copied to clipboard.',
+    );
   });
   dom.sourceDetails.addEventListener('toggle', () => {
-    if (dom.sourceDetails.open && state.code) {
+    if (dom.sourceDetails.open && currentSourceText()) {
       window.setTimeout(() => {
-        if (state.code && codeIsPinned()) dom.sourceScroll.scrollTop = dom.sourceScroll.scrollHeight;
+        if (currentSourceText() && codeIsPinned()) {
+          dom.sourceScroll.scrollTop = dom.sourceScroll.scrollHeight;
+        }
       }, 0);
     }
   });
 
   dom.libraryBtn.addEventListener('click', () => setLibraryOpen(!state.libraryOpen));
   dom.closeLibrary.addEventListener('click', () => setLibraryOpen(false));
+  dom.library.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab' || !state.libraryOpen || !libraryIsModal()) return;
+    const focusables = Array.from(
+      dom.library.querySelectorAll(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((el) => el.getClientRects().length > 0);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
   dom.refreshLibraryBtn.addEventListener('click', () => refreshLibrary());
   dom.inspectorToggle.addEventListener('click', () => {
     setInspectorOpen(!document.body.classList.contains('inspector-open'));
@@ -4358,8 +5226,11 @@ function init() {
   syncDrawerA11y();
   setTemperatureFill();
   restoreTokenBudget();
+  restoreCropPreference();
   resetTimeline();
   resetStatsUI();
+  resetCodePane();
+  renderSessionMeta(null);
   updateFileUI();
   updateControls();
   renderStatus();

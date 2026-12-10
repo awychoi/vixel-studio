@@ -839,6 +839,14 @@ def create_app(
 
             status = _status(current_service)
             if not demo and not bool(status.get("real")):
+                if str(status.get("backend") or "") == "demo":
+                    return _error_response(
+                        503,
+                        "model_unavailable",
+                        "the demo engine cannot trace uploads; use the Demo button "
+                        "or start a local checkpoint",
+                        detail="backend: demo",
+                    )
                 return _error_response(
                     503,
                     "model_unavailable",
@@ -954,6 +962,13 @@ def create_app(
         if path is None:
             return _not_found("library source not found")
         return FileResponse(path, media_type="image/png")
+
+    @app.get("/api/library/{library_id}/trace")
+    async def library_trace(library_id: str, request: Request) -> Any:
+        trace = request.app.state.library.trace(library_id)
+        if trace is None:
+            return _not_found("library trace not found")
+        return {"ok": True, **trace}
 
     @app.delete("/api/library/{library_id}")
     async def delete_library_item(library_id: str, request: Request) -> Any:
