@@ -1,0 +1,36 @@
+<svg width="240" height="64" viewBox="0 0 240 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <g transform="translate(4, 4)">
+    <rect x="2" y="2" width="52" height="52" rx="10" stroke="#1E3A5F" stroke-width="2"/>
+    <g fill="#1E3A5F">
+      <rect x="12" y="12" width="4" height="4" rx="1"/>
+      <rect x="20" y="12" width="4" height="4" rx="1"/>
+      <rect x="28" y="12" width="4" height="4" rx="1"/>
+      <rect x="36" y="12" width="4" height="4" rx="1"/>
+      <rect x="44" y="12" width="4" height="4" rx="1"/>
+      <rect x="12" y="20" width="4" height="4" rx="1"/>
+      <rect x="28" y="20" width="4" height="4" rx="1"/>
+      <rect x="44" y="20" width="4" height="4" rx="1"/>
+      <rect x="12" y="28" width="4" height="4" rx="1"/>
+      <rect x="20" y="28" width="4" height="4" rx="1"/>
+      <rect x="36" y="28" width="4" height="4" rx="1"/>
+      <rect x="44" y="28" width="4" height="4" rx="1"/>
+      <rect x="12" y="36" width="4" height="4" rx="1"/>
+      <rect x="20" y="36" width="4" height="4" rx="1"/>
+      <rect x="36" y="36" width="4" height="4" rx="1"/>
+      <rect x="44" y="36" width="4" height="4" rx="1"/>
+      <rect x="12" y="44" width="4" height="4" rx="1"/>
+      <rect x="20" y="44" width="4" height="4" rx="1"/>
+      <rect x="28" y="44" width="4" height="4" rx="1"/>
+      <rect x="36" y="44" width="4" height="4" rx="1"/>
+      <rect x="44" y="44" width="4" height="4" rx="1"/>
+    </g>
+    <rect x="12" y="12" width="6" height="12" rx="1" fill="#F0F9FF"/>
+    <rect x="18" y="24" width="6" height="10" rx="1" fill="#F0F9FF"/>
+    <rect x="24" y="34" width="8" height="8" rx="1" fill="#06B6D4"/>
+    <rect x="32" y="24" width="6" height="10" rx="1" fill="#F0F9FF"/>
+    <rect x="38" y="12" width="6" height="12" rx="1" fill="#F0F9FF"/>
+  </g>
+  <text x="78" y="32" fill="#F0F9FF" font-family="'JetBrains Mono', monospace" font-size="25" font-weight="700" letter-spacing="3.5">VIXEL</text>
+  <rect x="78" y="44" width="18" height="1.5" fill="#06B6D4"/>
+  <text x="104" y="49" fill="#06B6D4" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="500" letter-spacing="2.8">STUDIO</text>
+</svg>

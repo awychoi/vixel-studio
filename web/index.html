@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#0d0f12">
 <meta name="description" content="Vixel Studio — a local live SVG trace studio. Drop an image, watch Unlimited-SVG write vector, stroke by stroke.">
 <title>Vixel Studio — svg trace studio</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2314171c'/%3E%3Cpath d='M8 9l8 15 8-15' fill='none' stroke='%23e2543a' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='24' cy='9' r='2.2' fill='%237ee0b8'/%3E%3C/svg%3E">
+<link rel="icon" href="/static/assets/vixel-studio-icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -16,17 +16,8 @@
 
 <header class="topbar">
   <div class="brand">
-    <span class="brand-mark" aria-hidden="true">
-      <svg viewBox="0 0 32 32" width="26" height="26" fill="none">
-        <rect x="1" y="1" width="30" height="30" rx="8" stroke="currentColor" stroke-opacity=".22"></rect>
-        <path d="M9 10.5 16 23l7-12.5" stroke="var(--accent)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"></path>
-        <circle cx="24.2" cy="10.5" r="2" fill="var(--live)"></circle>
-      </svg>
-    </span>
-    <span class="brand-text">
-      <span class="wordmark">VIXEL</span>
-      <span class="subtitle">svg trace studio</span>
-    </span>
+    <img class="brand-lockup" src="/static/assets/vixel-studio-lockup.svg" width="240" height="64" alt="Vixel Studio">
+    <img class="brand-icon" src="/static/assets/vixel-studio-icon.svg" width="56" height="56" alt="Vixel Studio">
   </div>
 
   <div class="status-cluster">
@@ -160,6 +151,15 @@
           </div>
           <input type="number" id="seed" class="text-input" inputmode="numeric" min="0" step="1" placeholder="random each run" autocomplete="off">
         </div>
+
+        <div class="control">
+          <div class="control-label">
+            <label for="sessionName">Session name</label>
+            <span class="optional">optional</span>
+          </div>
+          <input type="text" id="sessionName" class="text-input session-name-input" maxlength="120" placeholder="auto — name this session" autocomplete="off">
+          <p class="hint">Shown in Sessions. Leave blank to auto-name.</p>
+        </div>
       </section>
     </div>
 
@@ -177,7 +177,6 @@
         <span id="traceLabel">Trace image</span>
         <kbd class="btn-kbd">⌘↵</kbd>
       </button>
-      <p class="rail-foot">Local only · nothing leaves this machine</p>
     </div>
   </aside>
 
@@ -412,6 +411,10 @@
       <span class="library-sub" id="librarySub">session history</span>
     </div>
     <div class="library-actions">
+      <button type="button" class="btn btn-tool" id="newSessionBtn" title="Clear the canvas and start a new session">
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke-linecap="round"></path></svg>
+        New session
+      </button>
       <button type="button" class="btn btn-tool" id="refreshLibraryBtn">
         <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.8v3.4h-3.4" stroke-linecap="round" stroke-linejoin="round"></path></svg>
         Refresh
@@ -548,6 +551,19 @@
     <div class="confirm-actions">
       <button type="submit" class="btn btn-ghost" value="cancel" id="confirmCancel">Cancel</button>
       <button type="submit" class="btn btn-danger" value="confirm" id="confirmDelete">Delete session</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="confirm-dialog" id="renameDialog" aria-labelledby="renameTitle">
+  <form method="dialog" class="confirm-body" id="renameForm">
+    <span class="eyebrow">Session name</span>
+    <h2 class="confirm-title" id="renameTitle">Rename session</h2>
+    <label class="sr-only" for="renameInput">Session name</label>
+    <input class="text-input rename-input" id="renameInput" name="title" maxlength="120" required autocomplete="off" placeholder="e.g. coastal dusk">
+    <div class="confirm-actions">
+      <button type="button" class="btn btn-ghost" id="renameCancel">Cancel</button>
+      <button type="submit" class="btn btn-primary" id="renameSave" value="save">Save name</button>
     </div>
   </form>
 </dialog>

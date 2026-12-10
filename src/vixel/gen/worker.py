@@ -32,7 +32,7 @@ from typing import Any
 
 from ..config import Settings
 from ..events import ErrorCode, JobState, make_event
-from ..jobs import JobSnapshot, Library
+from ..jobs import JobSnapshot, Library, clean_title
 from ..stream.repair import repair_svg
 from ..stream.sanitize import sanitize_document
 from ..stream.scanner import SvgScanner
@@ -87,6 +87,7 @@ class _JobCommand:
     source_png: bytes | None
     demo: bool
     snapshot: JobSnapshot
+    name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -365,6 +366,7 @@ class GeneratorService:
                     command.source_png,
                     command.demo,
                     command.snapshot,
+                    command.name,
                 )
             except Exception:  # noqa: BLE001 - one bad job must not kill the worker
                 logger.exception("unhandled error while running a generation job")
@@ -474,11 +476,13 @@ class GeneratorService:
         params: GenerationParams,
         source_png: bytes | None,
         demo: bool = False,
+        name: str | None = None,
     ) -> JobHandle:
         """Claim the slot and enqueue a job. Must run on the event loop."""
         loop = asyncio.get_running_loop()
         params = params.normalized()
         backend = self.demo_backend if demo else self.backend
+        session_name = clean_title(name)
 
         with self._slot:
             if not self._started or self._stopping:
@@ -546,6 +550,7 @@ class GeneratorService:
                     source_png=source_png,
                     demo=demo,
                     snapshot=snapshot,
+                    name=session_name,
                 )
             )
         return handle
@@ -671,6 +676,7 @@ class GeneratorService:
         source_png: bytes | None,
         demo: bool,
         snapshot: JobSnapshot,
+        name: str | None = None,
     ) -> None:
         sink = _EventSink(loop, handle)
         started = time.monotonic()
@@ -1157,7 +1163,8 @@ class GeneratorService:
                     "truncated": truncated,
                     "warnings": list(warnings),
                     "source_sha256": image.sha256 if image is not None else None,
-                    "title": f"Vixel {backend.id} {time.strftime('%Y-%m-%d %H:%M:%S')}",
+                    "title": clean_title(name)
+                    or f"Vixel {backend.id} {time.strftime('%Y-%m-%d %H:%M:%S')}",
                     "demo": demo,
                     "tokens": stats["tokens"],
                     "duration": stats["elapsed"],

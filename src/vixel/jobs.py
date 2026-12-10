@@ -26,6 +26,24 @@ from typing import Any
 
 ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
 
+#: Session names are short, single-line labels. They are stored in meta.json
+#: and shown in the session list; they are never HTML.
+MAX_TITLE_CHARS = 120
+
+
+def clean_title(value: object) -> str | None:
+    """Normalize a user-provided session name, or return None if it is empty.
+
+    Collapses whitespace, drops control characters, trims, and caps the length.
+    Both the job path and the rename API use this, so the stored title is the
+    same no matter where it came from.
+    """
+    if not isinstance(value, str):
+        return None
+    text = "".join(ch for ch in value if ch.isprintable())
+    text = " ".join(text.split())[:MAX_TITLE_CHARS].strip()
+    return text or None
+
 #: Prefix for in-progress writes. Deliberately does not match :data:`ID_RE`, so
 #: ``list``/``count`` never publish a partially written directory.
 STAGING_PREFIX = ".staging-"
@@ -129,6 +147,40 @@ class Library:
             shutil.rmtree(staging, ignore_errors=True)
             raise
         return library_id
+
+    def rename(self, library_id: str, title: object) -> dict[str, Any] | None:
+        """Set the display name on a saved session. Returns the updated item.
+
+        ``meta.json`` is rewritten through a temporary file in the same
+        directory and ``os.replace``, so a reader never sees a truncated JSON
+        document. An empty name raises ``ValueError``; an unknown/invalid id
+        returns ``None``.
+        """
+        cleaned = clean_title(title)
+        if cleaned is None:
+            raise ValueError("a session name is required")
+        try:
+            d = self._dir(library_id)
+        except ValueError:
+            return None
+        meta_path = self._file(d, "meta.json")
+        if meta_path is None:
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(meta, dict):
+            return None
+        meta["title"] = cleaned
+        temp = d / f".meta-{uuid.uuid4().hex}.json"
+        try:
+            temp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            os.replace(temp, meta_path)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+        return self.get(library_id)
 
     def get(self, library_id: str) -> dict[str, Any] | None:
         try:

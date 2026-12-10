@@ -709,7 +709,20 @@ export function previewMetaText({
 
 /** The rail's source context label while a saved trace is on the canvas. */
 export function loadedSourceLabel(hasSource) {
-  return hasSource ? 'Input from the loaded trace' : 'Input for the next run';
+  return hasSource
+    ? 'Input from the loaded trace — tracing creates a new session'
+    : 'Input for the next run';
+}
+
+/**
+ * The name shown on a session card. Sessions saved before naming existed fall
+ * back to their relative time rather than showing an empty line.
+ */
+export function sessionTitle(item) {
+  const title = item && typeof item.title === 'string' ? item.title.trim() : '';
+  if (title) return title;
+  const when = formatRelativeTime(item && item.created);
+  return when && when !== 'saved' ? `Session ${when}` : 'Untitled session';
 }
 
 /* ------------------------------------------------------------------ */

@@ -48,6 +48,7 @@ import {
   sessionMetaLine,
   sessionPhases,
   sessionStats,
+  sessionTitle,
   statusView,
   streamPhaseHint,
   terminalAnnouncement,
@@ -133,6 +134,7 @@ const dom = {
   maxTokens: byId('maxTokens'),
   customTokens: byId('customTokens'),
   seed: byId('seed'),
+  sessionName: byId('sessionName'),
   traceBtn: byId('traceBtn'),
   traceLabel: byId('traceLabel'),
   cancelBtn: byId('cancelBtn'),
@@ -224,6 +226,11 @@ const dom = {
   library: byId('library'),
   librarySub: byId('librarySub'),
   refreshLibraryBtn: byId('refreshLibraryBtn'),
+  newSessionBtn: byId('newSessionBtn'),
+  renameDialog: byId('renameDialog'),
+  renameInput: byId('renameInput'),
+  renameCancel: byId('renameCancel'),
+  renameSave: byId('renameSave'),
   closeLibrary: byId('closeLibrary'),
   libraryEmpty: byId('libraryEmpty'),
   libraryList: byId('libraryList'),
@@ -251,6 +258,7 @@ const state = {
   health: null,
   online: false,
   externalBusy: false,
+  starting: false,
   image: null, // { file, url, width, height, decoded }
   preview: {
     status: 'idle', // idle | loading | ready | error
@@ -266,6 +274,7 @@ const state = {
   },
   loadedSource: null, // { url, width, height, name } from /api/library/{id}/source
   loadedTraceId: '',
+  loadedTraceTitle: '',
   loadedSourceSeq: 0,
   loadedSourceController: null,
   demoPreview: null, // { url, width, height, name }
@@ -864,13 +873,23 @@ function previewReady() {
   );
 }
 
+function sourceReady() {
+  if (state.image) return previewReady();
+  return Boolean(
+    state.loadedSource &&
+      state.loadedSource.url &&
+      state.loadedSource.width > 0 &&
+      state.loadedSource.height > 0,
+  );
+}
+
 function canTrace() {
   return traceAvailability({
     online: state.online,
-    hasImage: Boolean(state.image),
-    previewReady: previewReady(),
+    hasImage: Boolean(state.image || state.loadedSource),
+    previewReady: sourceReady(),
     modelReady: state.modelReady,
-    running: state.running,
+    running: state.running || state.starting,
     externalBusy: state.externalBusy,
     gateBlocked: currentGate().blocked,
     cancelPending: state.cancelPending,
@@ -880,6 +899,7 @@ function canTrace() {
 function updateControls() {
   const running = state.running;
   const hasImage = Boolean(state.image);
+  const hasSource = Boolean(state.image || state.loadedSource);
   document.body.classList.toggle('run-active', running);
   const hasSvg = Boolean(state.finalSvg);
   const hasCode = Boolean(state.code);
@@ -889,12 +909,20 @@ function updateControls() {
   dom.maxTokens.disabled = running;
   if (dom.customTokens) dom.customTokens.disabled = running;
   dom.seed.disabled = running;
+  if (dom.sessionName) {
+    dom.sessionName.disabled = running;
+    dom.sessionName.placeholder =
+      state.loadedTraceId && !state.image
+        ? `${state.loadedTraceTitle || 'Saved trace'} · retrace`
+        : 'auto — name this session';
+  }
+  if (dom.newSessionBtn) dom.newSessionBtn.disabled = running || state.starting;
   dom.dropzone.disabled = running;
   dom.fileInput.disabled = running;
   dom.clearFile.hidden = !hasImage;
   dom.clearFile.disabled = running;
-  dom.demoBtn.disabled = running || !state.online || gate.blocked;
-  dom.emptyDemoBtn.disabled = running || !state.online || gate.blocked;
+  dom.demoBtn.disabled = running || state.starting || !state.online || gate.blocked;
+  dom.emptyDemoBtn.disabled = running || state.starting || !state.online || gate.blocked;
   dom.cancelBtn.hidden = !running;
   dom.cancelBtn.disabled = running ? state.cancelRequested : false;
   dom.cancelLabel.textContent = state.cancelRequested ? 'Cancelling…' : 'Cancel trace';
@@ -903,7 +931,7 @@ function updateControls() {
     dom.stageCancelBtn.disabled = running ? state.cancelRequested : false;
   }
 
-  const demoBlocked = hasImage && !running && !isRealHealth(state.health);
+  const demoBlocked = hasSource && !running && !isRealHealth(state.health);
   const gateShown = (gate.blocked && !running) || demoBlocked;
   const gateText =
     gate.blocked && !running ? gate.reason : demoBlocked ? DEMO_UPLOAD_REASON : '';
@@ -940,7 +968,9 @@ function updateControls() {
     ? 'Tracing…'
     : hasImage && !previewReady() && state.preview.status === 'loading'
       ? 'Preparing preview…'
-      : 'Trace image';
+      : !hasImage && state.loadedSource
+        ? 'Trace as new session'
+        : 'Trace image';
 
   const hasExport = hasSvg || Boolean(state.draftSvg);
   dom.downloadSvgBtn.disabled = !hasExport;
@@ -959,12 +989,17 @@ function updateControls() {
   else if (state.cancelPending) reason = 'Waiting for the previous trace to finish cancelling';
   else if (!state.online) reason = 'Start the studio server to trace';
   else if (gate.blocked) reason = gate.reason;
-  else if (!hasImage) reason = 'Choose an image first';
-  else if (state.preview.status === 'loading') reason = 'Preparing the image preview';
-  else if (state.preview.status === 'error') reason = 'Fix the image preview error before tracing';
+  else if (!hasSource) reason = 'Choose an image first';
+  else if (state.image && state.preview.status === 'loading')
+    reason = 'Preparing the image preview';
+  else if (state.image && state.preview.status === 'error')
+    reason = 'Fix the image preview error before tracing';
   else if (!isRealHealth(state.health)) reason = DEMO_UPLOAD_REASON;
   else if (!state.modelReady) reason = 'The MLX model is not ready yet';
   else if (state.externalBusy) reason = 'Another trace is running';
+  if (!hasImage && state.loadedSource && !dom.traceBtn.disabled) {
+    reason = 'Trace this saved source into a new session';
+  }
   dom.traceBtn.title = reason;
   dom.dropzone.title = running ? 'A trace is in progress' : 'Choose an image to trace';
 
@@ -1247,6 +1282,7 @@ function releaseLoadedSource() {
 
 function clearLoadedTraceView() {
   state.loadedTraceId = '';
+  state.loadedTraceTitle = '';
   releaseLoadedSource();
   if (dom.sourceContext) dom.sourceContext.hidden = true;
 }
@@ -1601,6 +1637,7 @@ function updateFileUI() {
         ? `${fmt.number(demoSource.width)} × ${fmt.number(demoSource.height)}`
         : 'bundled demo';
     dom.fileMeta.textContent = `${dims} · demo source`;
+    dom.fileMeta.title = dom.fileMeta.textContent;
     dzReplace.textContent = 'demo source';
     return;
   }
@@ -1608,14 +1645,15 @@ function updateFileUI() {
   if (loadedSource) {
     dom.dropzone.setAttribute(
       'aria-label',
-      'Source image from the loaded trace. Click to choose a different image.',
+      'Source image from the loaded trace. Click to choose a different image; tracing saves a new session.',
     );
     dom.fileName.textContent = loadedSource.name || 'trace input';
     const dims =
       loadedSource.width > 0 && loadedSource.height > 0
         ? `${fmt.number(loadedSource.width)} × ${fmt.number(loadedSource.height)}`
         : 'image';
-    dom.fileMeta.textContent = `${dims} · loaded trace source`;
+    dom.fileMeta.textContent = dims;
+    dom.fileMeta.title = dims;
     dzReplace.textContent = 'loaded trace input';
     return;
   }
@@ -1625,13 +1663,15 @@ function updateFileUI() {
     `Selected image ${fileSource.file.name || 'image'}. Click to replace.`,
   );
   dom.fileName.textContent = fileSource.file.name || 'image';
-  dom.fileMeta.textContent = previewMetaText({
+  const metaText = previewMetaText({
     status: state.preview.status,
     width: state.preview.width || fileSource.width,
     height: state.preview.height || fileSource.height,
     bytes: fileSource.file.size,
     fallback,
   });
+  dom.fileMeta.textContent = metaText;
+  dom.fileMeta.title = metaText;
   dzReplace.textContent = 'Click to replace';
 }
 
@@ -2489,7 +2529,7 @@ function handleJobHttpFailure(res) {
 }
 
 async function startJob({ demo = false } = {}) {
-  if (state.running) return;
+  if (state.running || state.starting) return;
   if (state.cancelPending) {
     toast('warn', 'Waiting for the previous trace to finish cancelling. Try again in a moment.');
     return;
@@ -2508,11 +2548,11 @@ async function startJob({ demo = false } = {}) {
     toast('warn', 'Another trace is running. Wait for it to finish.');
     return;
   }
-  if (!demo && !state.image) {
+  if (!demo && !state.image && !state.loadedSource) {
     toast('warn', 'Choose an image first, or run the demo.');
     return;
   }
-  if (!demo && !previewReady()) {
+  if (!demo && !sourceReady()) {
     toast('warn', 'Wait for the image preview to finish before tracing.');
     return;
   }
@@ -2528,6 +2568,46 @@ async function startJob({ demo = false } = {}) {
     max_tokens: params.max_tokens,
     seed: params.seed,
   };
+
+  const typedName = dom.sessionName ? dom.sessionName.value.trim() : '';
+  let sessionName = typedName;
+  if (!sessionName && state.loadedTraceId && !state.image) {
+    sessionName = `${state.loadedTraceTitle || 'Saved trace'} · retrace`;
+  }
+  if (sessionName.length > 120) {
+    toast('warn', 'Session names are limited to 120 characters.');
+    if (dom.sessionName) dom.sessionName.focus();
+    return;
+  }
+
+  // "Trace image" on a restored session works from its saved source and saves
+  // a new session. The old session file is never touched.
+  let uploadFile = state.image ? state.image.file : null;
+  if (!demo && !uploadFile && state.loadedSource) {
+    state.starting = true;
+    updateControls();
+    try {
+      const sourceResponse = await fetch(state.loadedSource.url, { cache: 'no-store' });
+      if (!sourceResponse.ok) throw new Error(`source ${sourceResponse.status}`);
+      const blob = await sourceResponse.blob();
+      if (!blob || blob.size === 0) throw new Error('the saved source is empty');
+      const base =
+        String(state.loadedTraceTitle || 'saved trace')
+          .replace(/[\\/:*?"<>|\s]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 60) || 'saved-trace';
+      uploadFile = new File([blob], `${base}.png`, {
+        type: blob.type || 'image/png',
+      });
+    } catch {
+      state.starting = false;
+      updateControls();
+      toast('error', 'The saved source image could not be loaded. Choose an image instead.');
+      return;
+    }
+    state.starting = false;
+    updateControls();
+  }
 
   if (demo) clearLoadedTraceView();
   clearCompleteFlash();
@@ -2573,12 +2653,13 @@ async function startJob({ demo = false } = {}) {
   }
 
   const form = new FormData();
-  if (!demo && state.image) {
-    form.append('image', state.image.file, state.image.file.name || 'image.png');
+  if (!demo && uploadFile) {
+    form.append('image', uploadFile, uploadFile.name || 'image.png');
   }
   form.append('temperature', String(params.temperature));
   form.append('max_tokens', String(params.max_tokens));
   if (params.seed !== null) form.append('seed', String(params.seed));
+  if (sessionName) form.append('name', sessionName);
   if (demo) form.append('demo', '1');
 
   try {
@@ -4070,6 +4151,9 @@ function renderLibrary() {
   const focusedDelete = Boolean(
     active && active.classList && active.classList.contains('lib-delete'),
   );
+  const focusedRename = Boolean(
+    active && active.classList && active.classList.contains('lib-rename'),
+  );
   dom.libraryList.replaceChildren();
   const items = state.library;
   dom.libraryEmpty.hidden = items.length > 0;
@@ -4129,12 +4213,18 @@ function renderLibrary() {
 
     const meta = document.createElement('span');
     meta.className = 'lib-meta';
+    const name = sessionTitle(item);
+    const title = document.createElement('span');
+    title.className = 'lib-title';
+    title.textContent = name;
+    title.title = name;
     const time = document.createElement('span');
+    time.className = 'lib-time';
     time.textContent = formatRelativeTime(item.created);
     const tokens = document.createElement('span');
     tokens.className = 'lib-tokens';
     tokens.textContent = sessionCardMeta(item);
-    meta.append(time, tokens);
+    meta.append(title, time, tokens);
 
     const model = document.createElement('span');
     model.className = 'lib-model';
@@ -4146,6 +4236,19 @@ function renderLibrary() {
 
     open.append(thumb, meta, model);
     open.addEventListener('click', () => loadLibraryItem(item, open));
+
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.className = 'lib-rename';
+    rename.setAttribute('aria-label', `Rename session “${name}”`);
+    rename.title = 'Rename session';
+    rename.innerHTML =
+      '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M3 11.4 11.2 3.2l1.6 1.6L4.6 13 3 13.4z" stroke-linecap="round" stroke-linejoin="round"></path><path d="m9.7 4.7 1.6 1.6" stroke-linecap="round"></path></svg>';
+    rename.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      renameLibraryItem(item);
+    });
 
     const del = document.createElement('button');
     del.type = 'button';
@@ -4159,14 +4262,20 @@ function renderLibrary() {
       deleteLibraryItem(item);
     });
 
-    li.append(open, del);
+    li.append(open, rename, del);
     dom.libraryList.append(li);
   }
 
   if (focusedId && state.libraryOpen) {
     const card = dom.libraryList.querySelector(`li.lib-card[data-id="${focusedId}"]`);
     const target = card
-      ? card.querySelector(focusedDelete ? '.lib-delete' : '.lib-open')
+      ? card.querySelector(
+          focusedDelete
+            ? '.lib-delete'
+            : focusedRename
+              ? '.lib-rename'
+              : '.lib-open',
+        )
       : null;
     if (target) target.focus({ preventScroll: true });
   }
@@ -4259,6 +4368,7 @@ async function loadLibraryItem(item, button) {
   state.demoPreview = null;
   clearLoadedTraceView();
   state.loadedTraceId = String(item.id);
+  state.loadedTraceTitle = sessionTitle(item);
   updateFileUI();
   const sourceToken = state.loadedSourceSeq;
   const sourcePromise = fetchLibrarySource(item, sourceToken);
@@ -4373,6 +4483,9 @@ async function loadLibraryItem(item, button) {
       state.loadedSource = loaded;
       updateFileUI();
       updateCanvasMeta();
+      // The source arrives after the SVG; re-evaluate Trace now that the
+      // restored input is available (and can be re-traced into a new session).
+      updateControls();
     }
 
     if (state.loadedSourceSeq !== sourceToken) return;
@@ -4406,6 +4519,97 @@ async function loadLibraryItem(item, button) {
     }
   } finally {
     if (button) button.disabled = false;
+  }
+}
+
+function askRename(current) {
+  return new Promise((resolve) => {
+    if (!dom.renameDialog) {
+      resolve(null);
+      return;
+    }
+    dom.renameInput.value = current || '';
+    dom.renameDialog.returnValue = '';
+    const onClose = () => {
+      dom.renameDialog.removeEventListener('close', onClose);
+      resolve(
+        dom.renameDialog.returnValue === 'save'
+          ? dom.renameInput.value.trim()
+          : null,
+      );
+    };
+    dom.renameDialog.addEventListener('close', onClose);
+    try {
+      dom.renameDialog.showModal();
+    } catch {
+      resolve(null);
+      return;
+    }
+    dom.renameInput.focus();
+    dom.renameInput.select();
+  });
+}
+
+async function renameLibraryItem(item) {
+  if (!item || !item.id) return;
+  const current = sessionTitle(item);
+  const next = await askRename(current);
+  if (next === null) return;
+  if (!next || next === current) return;
+  try {
+    const res = await fetch(`/api/library/${encodeURIComponent(item.id)}`, {
+      method: 'PATCH',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ title: next }),
+    });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(
+        payload && payload.message
+          ? String(payload.message)
+          : `The server returned ${res.status}.`,
+      );
+    }
+    const updated =
+      payload && payload.item && typeof payload.item === 'object'
+        ? payload.item
+        : { ...item, title: next };
+    state.library = state.library.map((row) =>
+      String(row.id) === String(item.id) ? { ...row, ...updated } : row,
+    );
+    if (state.loadedTraceId === String(item.id)) {
+      state.loadedTraceTitle = next;
+    }
+    renderLibrary();
+    updateControls();
+    toast('info', 'Session renamed.');
+  } catch (error) {
+    toast(
+      'error',
+      error && error.message ? error.message : 'Could not rename the session.',
+    );
+  }
+}
+
+function startNewSession() {
+  if (state.running || state.starting) {
+    toast('warn', 'Cancel the current trace before starting a new session.');
+    return;
+  }
+  setLibraryOpen(false);
+  releaseImage();
+  clearLoadedTraceView();
+  state.demoPreview = null;
+  state.starting = false;
+  clearOutput();
+  if (dom.sessionName) dom.sessionName.value = '';
+  updateFileUI();
+  updateControls();
+  renderStatus();
+  toast('info', 'New session ready — choose an image or run the demo.');
+  if (dom.emptyChooseBtn && !dom.emptyChooseBtn.closest('[inert]')) {
+    dom.emptyChooseBtn.focus({ preventScroll: false });
   }
 }
 
@@ -5086,6 +5290,14 @@ function bindEvents() {
     }
   });
   dom.refreshLibraryBtn.addEventListener('click', () => refreshLibrary());
+  if (dom.newSessionBtn) {
+    dom.newSessionBtn.addEventListener('click', startNewSession);
+  }
+  if (dom.renameCancel) {
+    dom.renameCancel.addEventListener('click', () => {
+      if (dom.renameDialog) dom.renameDialog.close('cancel');
+    });
+  }
   dom.inspectorToggle.addEventListener('click', () => {
     setInspectorOpen(!document.body.classList.contains('inspector-open'));
   });

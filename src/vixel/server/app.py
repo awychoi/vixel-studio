@@ -31,7 +31,7 @@ from starlette.staticfiles import StaticFiles
 
 from ..config import VERSION, Settings
 from ..events import HEARTBEAT
-from ..jobs import Library
+from ..jobs import Library, clean_title
 from ..models import (
     ConversionConflict,
     ConversionManager,
@@ -835,6 +835,7 @@ def create_app(
             if max_tokens < 1:
                 max_tokens = 1
             seed = _parse_optional_int(_form_value(form, "seed"))
+            session_name = clean_title(_form_value(form, "name"))
             params = _make_params(temperature, max_tokens, seed)
 
             status = _status(current_service)
@@ -894,7 +895,9 @@ def create_app(
                     409, "converting", "a model conversion is already running"
                 )
             try:
-                handle = current_service.start_job(prepared, params, source_png, demo=demo)
+                handle = current_service.start_job(
+                    prepared, params, source_png, demo=demo, name=session_name
+                )
             except Exception as exc:
                 if _is_busy_error(exc):
                     return _error_response(409, "busy", "another job is already running")
@@ -969,6 +972,27 @@ def create_app(
         if trace is None:
             return _not_found("library trace not found")
         return {"ok": True, **trace}
+
+    @app.patch("/api/library/{library_id}")
+    async def rename_library_item(library_id: str, request: Request) -> Any:
+        try:
+            payload = await request.json()
+        except Exception:
+            return _error_response(400, "invalid_title", "expected a JSON body with a title")
+        if not isinstance(payload, dict) or not isinstance(payload.get("title"), str):
+            return _error_response(400, "invalid_title", "expected a title string")
+        try:
+            item = await run_in_threadpool(
+                request.app.state.library.rename, library_id, payload["title"]
+            )
+        except ValueError as exc:
+            return _error_response(400, "invalid_title", str(exc))
+        except Exception:
+            logger.exception("could not rename library item %s", library_id)
+            return _error_response(500, "internal", "could not rename the session")
+        if item is None:
+            return _not_found("library item not found")
+        return {"ok": True, "item": item}
 
     @app.delete("/api/library/{library_id}")
     async def delete_library_item(library_id: str, request: Request) -> Any:

@@ -173,7 +173,16 @@ VIXEL_MODEL_DIR=models/Unlimited-SVG-bf16 uv run vixel serve
    trace" note. At phone widths Sessions is a labelled modal sheet. Restoring never removes
    the saved copy; delete explicitly from the session list. Each session stores `svg.svg`,
    `source.png`, `meta.json` (`model`, `params`, `stats`, `warnings`, `truncated`, `attempts`,
-   `attempts_detail`), and `trace.jsonl` under `library/<id>/`.
+   `attempts_detail`, `title`), and `trace.jsonl` under `library/<id>/`.
+
+   **Name, rename, and start fresh.** The optional **Session name** in Generation becomes the
+   card's title (blank keeps the auto name). The pencil on a session card renames it in place;
+   the name is metadata only, so the art and trace never change. **New session** clears the
+   canvas and source without deleting anything, and a restored session's source can be
+   re-traced with **Trace as new session** — it is saved under a new id, leaving the original
+   untouched. Re-tracing needs a real checkpoint; the demo engine is replay-only and still
+   refuses uploads. The header lockup and favicon are the bundled brand assets in
+   `web/assets/`.
 
 **Loops are caught automatically.** While a `path`'s `d` or a `polyline`/`polygon`'s `points`
 grows, the studio watches for a short cycle repeated eight or more times. A detected loop stops
@@ -221,13 +230,14 @@ job-creation round-trip.
 | `GET` | `/static/{path}` | Web assets |
 | `GET` | `/api/health` | `{ok, version, backend, real, model:{state,id,detail,name,dtype,bits,path}, busy, job, library_count, uptime}` |
 | `POST` | `/api/preview` | JSON `{ok,width,height,alpha,preview}`; `preview` is a `data:image/png;base64,…` thumbnail with a ≤900 px long edge. Server-side decode (HEIC/HEIF/AVIF included); starts no job and does not touch the model. |
-| `POST` | `/api/jobs` | **SSE stream**; multipart `image` file + `temperature`, `max_tokens`, `seed`, `demo` |
+| `POST` | `/api/jobs` | **SSE stream**; multipart `image` file + `temperature`, `max_tokens`, `seed`, `demo`, `name` |
 | `POST` | `/api/jobs/{id}/cancel` | `{ok}` or 404 |
 | `GET` | `/api/jobs/{id}` | Job snapshot or 404 |
 | `GET` | `/api/library` | `{items:[…]}`; each item is the full saved session (`model`, `params`, `stats` including `phases`/`attempts`/`attempts_detail`, `warnings`, `valid`, `truncated`, `tokens`, `duration`, `has_trace`, `url_svg`, `url_source`, `url_trace`) |
 | `GET` | `/api/library/{id}/svg` | `image/svg+xml` |
 | `GET` | `/api/library/{id}/source` | `image/png` |
 | `GET` | `/api/library/{id}/trace` | `{ok,tokens,bytes,text,capped,truncated,attempt,attempts}` — raw model token stream for the saved final attempt; `capped`/`truncated` mean only the 2,000,000-char tail is returned |
+| `PATCH` | `/api/library/{id}` | JSON `{title}` → `{ok,item}`; renames the session without touching its SVG/trace |
 | `DELETE` | `/api/library/{id}` | `{ok}` |
 
 Errors: busy → `409 {"code":"busy"}`; model not ready outside demo → `503
@@ -280,6 +290,7 @@ More: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · model/preprocessing detail
 | **Busy (409)** | One job at a time by design. Wait for the current job to finish or cancel it. |
 | **Where did my last drawing go?** | Every finished run is kept as a session. Open **Sessions** in the top bar, pick the run, and the canvas plus its technicals come back (including the raw token trace). Sessions live under `library/<id>/` and survive restarts; a new run never overwrites them. |
 | **Demo mode won't trace my upload** | By design: the demo engine replays one recorded trace, so tracing an upload would fabricate fidelity. Use the **Demo** button, or run `uv run vixel serve` with a local checkpoint. The UI says so beside the disabled Trace button. |
+| **How do I name or re-trace a session?** | Type a **Session name** before tracing, or use the pencil on a session card to rename it later. **New session** clears the canvas without deleting anything; a restored session shows **Trace as new session**, which submits its saved source as a new job and saves a new session. The demo engine cannot re-trace uploads; use a real checkpoint. |
 
 ## Model facts and license
 
