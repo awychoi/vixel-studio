@@ -2076,6 +2076,7 @@ input[type="range"]::-moz-range-thumb {
   display: flex;
   flex-direction: column;
   height: 202px;
+  min-width: 0;
   border-top: 1px solid var(--line);
   background: #0a0c0f;
 }
@@ -2132,8 +2133,12 @@ input[type="range"]::-moz-range-thumb {
   display: flex;
   align-items: stretch;
   gap: 9px;
+  min-width: 0;
   margin: 0;
   padding: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
   list-style: none;
 }
 
@@ -3620,8 +3625,11 @@ body.is-dragging::after {
 @media (max-width: 760px) {
   .stage-cancel:not([hidden]) {
     display: inline-flex;
+    flex: none;
     align-items: center;
+    justify-content: center;
     gap: 5px;
+    width: auto;
     min-height: 44px;
     padding: 0 10px;
     font-size: 10px;
@@ -3882,6 +3890,7 @@ body.is-dragging::after {
 /* Sessions grid: rows keep their content and the sheet scrolls. */
 @media (max-width: 760px) {
   .library-body {
+    overflow-x: hidden;
     overflow-y: auto;
     min-height: 0;
   }
@@ -3889,6 +3898,8 @@ body.is-dragging::after {
   .library-list {
     align-content: start;
     grid-auto-rows: max-content;
+    overflow-x: hidden;
+    overflow-y: auto;
   }
 
   .lib-card {
