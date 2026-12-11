@@ -3,7 +3,7 @@ treatment: hero
 order: 10
 kicker: Local · Apple MLX · SVG
 banner: docs/assets/studio.jpg
-banner_alt: Vixel Studio after tracing a sunset illustration, with the source image, generation controls, live SVG canvas, and inspector timeline.
+banner_alt: Vixel Studio after tracing a sunset illustration, with the source image, generation controls, live SVG canvas, and the Draw / SVG / Edit inspector with its code editor.
 logo: docs/assets/vixel-studio-lockup.svg
 logo_light: docs/assets/vixel-studio-lockup-dark.svg
 link:

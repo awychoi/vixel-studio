@@ -2,7 +2,7 @@
 
 Drop an image and watch Unlimited-SVG model draw it as an editable SVG, stroke by stroke. It runs locally on the Mac with MLX. Models can be downloaded and converted to MLX within the app.
 
-![Vixel Studio after tracing a sunset illustration, showing the source image, generation controls, finished SVG, and inspector timeline](docs/assets/studio.jpg)
+![Vixel Studio after tracing a sunset illustration, showing the source image, generation controls, finished SVG, the Draw / SVG / Edit inspector, and the inline code editor](docs/assets/studio.jpg)
 
 ## Requirements
 

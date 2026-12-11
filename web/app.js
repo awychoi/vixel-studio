@@ -5091,6 +5091,9 @@ function finalizeRun() {
   }
 
   state.running = false;
+  // HandleDone sets the saved document while the run is still active, so the
+  // Edit tab was hidden by its running guard. Re-sync once the run has settled.
+  syncSourceTabs();
   syncLiveIndicator();
   stopClock();
 
