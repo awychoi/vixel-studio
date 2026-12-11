@@ -38,6 +38,7 @@ from ..models import (
     ConversionRequestError,
     ModelRegistry,
 )
+from .replay import build_replay
 from .sse import JobStreamingResponse, job_stream, sse_frame
 
 logger = logging.getLogger(__name__)
@@ -972,6 +973,39 @@ def create_app(
         if trace is None:
             return _not_found("library trace not found")
         return {"ok": True, **trace}
+
+    @app.get("/api/library/{library_id}/replay")
+    async def library_replay(library_id: str, request: Request) -> Any:
+        """Rebuild a session's drawing frames from its saved token trace.
+
+        Frames are token-indexed, not time-indexed: the client divides by the
+        session's decode rate and the chosen speed, so 1x/2x/4x are a playback
+        concern and the scan (and its cache) never depends on them.
+        """
+        library = request.app.state.library
+        meta = library.get(library_id)
+        if meta is None:
+            return _not_found("library item not found")
+        trace_path = library.trace_path(library_id)
+        if trace_path is None:
+            return _error_response(
+                404, "no_trace", "this session has no saved token trace to replay"
+            )
+        stats = meta.get("stats") if isinstance(meta.get("stats"), dict) else {}
+        try:
+            tps = float(stats.get("tps") or 0.0)
+        except (TypeError, ValueError):
+            tps = 0.0
+        if not (10.0 <= tps <= 400.0):
+            tps = 120.0
+        try:
+            replay = await run_in_threadpool(build_replay, str(trace_path))
+        except OSError:
+            logger.warning("could not read the trace for %s", library_id, exc_info=True)
+            return _error_response(
+                404, "no_trace", "this session's token trace could not be read"
+            )
+        return {"ok": True, "tps": tps, **replay}
 
     @app.patch("/api/library/{library_id}")
     async def rename_library_item(library_id: str, request: Request) -> Any:

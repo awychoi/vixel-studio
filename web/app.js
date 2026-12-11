@@ -190,6 +190,12 @@ const dom = {
   generationNote: byId('generationNote'),
   traceJumpBtn: byId('traceJumpBtn'),
   traceAttempt: byId('traceAttempt'),
+  liveDot: byId('liveDot'),
+  svgReady: byId('svgReady'),
+  replayControls: byId('replayControls'),
+  replayPlayBtn: byId('replayPlayBtn'),
+  replaySpeeds: byId('replaySpeeds'),
+  replaySpeedBtns: Array.from(document.querySelectorAll('.replay-speed')),
   downloadSvgBtn: byId('downloadSvgBtn'),
   downloadPngBtn: byId('downloadPngBtn'),
   copyBtn: byId('copyBtn'),
@@ -333,6 +339,23 @@ const state = {
   traceLoading: false,
   traceController: null,
   traceCache: new Map(),
+  liveIndicator: false,
+  svgReadyTimer: 0,
+  // Client-side replay of a saved trace. The server supplies token-indexed
+  // frames; the clock lives here so 1x/2x/4x never re-scan or re-run a model.
+  replay: {
+    running: false,
+    loading: false,
+    speed: 1,
+    frames: null,
+    tps: 120,
+    fullTrace: '',
+    finalSvg: '',
+    applied: 0,
+    shownChars: 0,
+    startedAt: 0,
+    raf: 0,
+  },
   libraryId: '',
   libraryCount: 0,
   warnings: [],
@@ -898,6 +921,8 @@ function canTrace() {
 
 function updateControls() {
   const running = state.running;
+  const replaying = isReplaying();
+  const busy = running || replaying;
   const hasImage = Boolean(state.image);
   const hasSource = Boolean(state.image || state.loadedSource);
   document.body.classList.toggle('run-active', running);
@@ -905,24 +930,24 @@ function updateControls() {
   const hasCode = Boolean(state.code);
   const gate = currentGate();
 
-  dom.tempRange.disabled = running;
-  dom.maxTokens.disabled = running;
-  if (dom.customTokens) dom.customTokens.disabled = running;
-  dom.seed.disabled = running;
+  dom.tempRange.disabled = busy;
+  dom.maxTokens.disabled = busy;
+  if (dom.customTokens) dom.customTokens.disabled = busy;
+  dom.seed.disabled = busy;
   if (dom.sessionName) {
-    dom.sessionName.disabled = running;
+    dom.sessionName.disabled = busy;
     dom.sessionName.placeholder =
       state.loadedTraceId && !state.image
         ? `${state.loadedTraceTitle || 'Saved trace'} · retrace`
         : 'auto — name this session';
   }
-  if (dom.newSessionBtn) dom.newSessionBtn.disabled = running || state.starting;
-  dom.dropzone.disabled = running;
-  dom.fileInput.disabled = running;
+  if (dom.newSessionBtn) dom.newSessionBtn.disabled = busy || state.starting;
+  dom.dropzone.disabled = busy;
+  dom.fileInput.disabled = busy;
   dom.clearFile.hidden = !hasImage;
-  dom.clearFile.disabled = running;
-  dom.demoBtn.disabled = running || state.starting || !state.online || gate.blocked;
-  dom.emptyDemoBtn.disabled = running || state.starting || !state.online || gate.blocked;
+  dom.clearFile.disabled = busy;
+  dom.demoBtn.disabled = busy || state.starting || !state.online || gate.blocked;
+  dom.emptyDemoBtn.disabled = busy || state.starting || !state.online || gate.blocked;
   dom.cancelBtn.hidden = !running;
   dom.cancelBtn.disabled = running ? state.cancelRequested : false;
   dom.cancelLabel.textContent = state.cancelRequested ? 'Cancelling…' : 'Cancel trace';
@@ -963,7 +988,7 @@ function updateControls() {
     state.demoGateAnnounced = false;
   }
 
-  dom.traceBtn.disabled = running || !canTrace() || gate.blocked;
+  dom.traceBtn.disabled = busy || !canTrace() || gate.blocked;
   dom.traceLabel.textContent = running
     ? 'Tracing…'
     : hasImage && !previewReady() && state.preview.status === 'loading'
@@ -972,7 +997,7 @@ function updateControls() {
         ? 'Trace as new session'
         : 'Trace image';
 
-  const hasExport = hasSvg || Boolean(state.draftSvg);
+  const hasExport = (hasSvg || Boolean(state.draftSvg)) && !replaying;
   dom.downloadSvgBtn.disabled = !hasExport;
   dom.downloadPngBtn.disabled = !hasExport;
   dom.copyBtn.disabled = !hasExport;
@@ -986,6 +1011,7 @@ function updateControls() {
 
   let reason = 'Start trace (⌘↵)';
   if (running) reason = 'A trace is in progress';
+  else if (replaying) reason = 'A replay is playing on the canvas';
   else if (state.cancelPending) reason = 'Waiting for the previous trace to finish cancelling';
   else if (!state.online) reason = 'Start the studio server to trace';
   else if (gate.blocked) reason = gate.reason;
@@ -1001,7 +1027,7 @@ function updateControls() {
     reason = 'Trace this saved source into a new session';
   }
   dom.traceBtn.title = reason;
-  dom.dropzone.title = running ? 'A trace is in progress' : 'Choose an image to trace';
+  dom.dropzone.title = busy ? 'A trace is in progress' : 'Choose an image to trace';
 
   syncTokenControl();
   syncModelsControls();
@@ -1454,6 +1480,7 @@ async function requestPreview(file, token) {
 }
 
 function beginPreview(file) {
+  stopReplay();
   stopPreviewRequest();
   const token = state.preview.token + 1;
   state.preview = {
@@ -1930,10 +1957,14 @@ function syncSourceTabs() {
   dom.sourceScroll.setAttribute('aria-labelledby', traceSelected ? 'traceTab' : 'svgTab');
   dom.sourceScroll.setAttribute(
     'aria-label',
-    traceSelected ? 'Raw model token stream' : 'Final SVG document',
+    traceSelected ? 'Live model token stream' : 'Final SVG document',
   );
   dom.sourceScroll.classList.toggle('is-trace', traceSelected);
   if (dom.traceJumpBtn) dom.traceJumpBtn.hidden = !traceSelected;
+  // Copy belongs to the cleaned document: the live feed is never copyable.
+  if (dom.copySourceBtn) dom.copySourceBtn.hidden = traceSelected;
+  // The footer's Copy/SVG/PNG controls follow the same rule through CSS.
+  document.body.classList.toggle('source-live', traceSelected);
   if (dom.traceAttempt) {
     const multiple = traceSelected && state.attempts > 1;
     dom.traceAttempt.hidden = !multiple;
@@ -1944,6 +1975,8 @@ function syncSourceTabs() {
       ? `Attempt ${state.attempts} of ${state.attempts} — final model stream (attempt 1 not saved)`
       : '';
   }
+  syncLiveIndicator();
+  syncReplayControls();
 }
 
 function updateCodeMeta() {
@@ -2112,6 +2145,10 @@ async function loadSessionTrace(id) {
 
 function setSourceTab(tab, { focus = false } = {}) {
   const next = tab === 'trace' && sourceTraceAvailable() ? 'trace' : 'svg';
+  if (next === 'svg') clearSvgReady();
+  // Replay controls live on the Live Stream tab; leaving it stops the replay
+  // rather than orphaning an animation with no visible stop button.
+  if (next !== 'trace' && state.replay.running) stopReplay();
   state.sourceTab = next;
   syncSourceTabs();
   if (next === 'trace' && dom.sourceDetails) dom.sourceDetails.open = true;
@@ -2128,6 +2165,273 @@ function setSourceTab(tab, { focus = false } = {}) {
   if (focus) (next === 'trace' ? dom.traceTab : dom.svgTab).focus();
   if (next === 'trace' && String(state.libraryId) && !state.rawTrace && !state.traceLoading) {
     loadSessionTrace(state.libraryId);
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Live indicator, cleaned-document check, and replay                  */
+/* ------------------------------------------------------------------ */
+
+/* The tab pulses only while tokens are actually arriving: not while the
+   queue waits, not during vision encode, and not on a finished session. */
+function syncLiveIndicator() {
+  const live = Boolean(state.running && !state.terminal && state.firstTokenAt);
+  if (live === state.liveIndicator) return;
+  state.liveIndicator = live;
+  if (dom.liveDot) dom.liveDot.hidden = !live;
+  if (dom.traceTab) dom.traceTab.classList.toggle('is-live', live);
+}
+
+function clearSvgReady() {
+  if (state.svgReadyTimer) {
+    window.clearTimeout(state.svgReadyTimer);
+    state.svgReadyTimer = 0;
+  }
+  if (!dom.svgReady) return;
+  dom.svgReady.hidden = true;
+  dom.svgReady.classList.remove('is-pop');
+}
+
+/* Cleanup finished: draw the eye to the cleaned document exactly once. */
+function flashSvgReady() {
+  if (!dom.svgReady) return;
+  clearSvgReady();
+  dom.svgReady.hidden = false;
+  // Restart the keyframes even when the previous flash is still fading.
+  void dom.svgReady.offsetWidth;
+  dom.svgReady.classList.add('is-pop');
+  state.svgReadyTimer = window.setTimeout(() => {
+    state.svgReadyTimer = 0;
+    if (!dom.svgReady) return;
+    dom.svgReady.hidden = true;
+    dom.svgReady.classList.remove('is-pop');
+  }, 4000);
+}
+
+const REPLAY_SPEEDS = [1, 2, 4];
+
+function readReplaySpeed() {
+  try {
+    const stored = Number(window.localStorage.getItem('vixel.replaySpeed'));
+    return REPLAY_SPEEDS.includes(stored) ? stored : 1;
+  } catch {
+    return 1;
+  }
+}
+
+function setReplaySpeed(speed) {
+  const next = REPLAY_SPEEDS.includes(Number(speed)) ? Number(speed) : 1;
+  state.replay.speed = next;
+  try {
+    window.localStorage.setItem('vixel.replaySpeed', String(next));
+  } catch {
+    /* private mode: the speed simply does not persist */
+  }
+  syncReplayControls();
+}
+
+function isReplaying() {
+  return Boolean(state.replay.running || state.replay.loading);
+}
+
+function replayAvailable() {
+  return Boolean(
+    state.sourceTab === 'trace' &&
+      state.libraryId &&
+      state.traceReady &&
+      !state.traceLoading &&
+      !state.running &&
+      !state.starting,
+  );
+}
+
+function syncReplayControls() {
+  if (!dom.replayControls) return;
+  const visible = state.sourceTab === 'trace' && Boolean(state.libraryId);
+  dom.replayControls.hidden = !visible;
+  if (!visible) return;
+  const playing = state.replay.running;
+  dom.replayPlayBtn.disabled = state.replay.loading || (!playing && !replayAvailable());
+  dom.replayPlayBtn.classList.toggle('is-playing', playing);
+  const label = playing ? 'Stop replay' : 'Replay drawing';
+  dom.replayPlayBtn.setAttribute('aria-label', label);
+  dom.replayPlayBtn.title = label;
+  for (const btn of dom.replaySpeedBtns) {
+    btn.disabled = playing || state.replay.loading;
+    btn.setAttribute(
+      'aria-pressed',
+      String(Number(btn.dataset.speed) === state.replay.speed),
+    );
+  }
+}
+
+async function startReplay() {
+  if (isReplaying() || state.running || state.starting) return;
+  const id = state.libraryId ? String(state.libraryId) : '';
+  if (!id || !state.finalSvg) return;
+  state.replay.loading = true;
+  syncReplayControls();
+  updateControls();
+  try {
+    const request = fetch(`/api/library/${encodeURIComponent(id)}/replay`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+    let trace = state.rawTrace;
+    if (!trace) {
+      await loadSessionTrace(id);
+      trace = state.rawTrace;
+    }
+    if (String(state.libraryId) !== id) return;
+    if (!trace || state.sourceTab !== 'trace') {
+      throw new Error('no raw stream');
+    }
+    const res = await request;
+    if (!res.ok) throw new Error(`replay ${res.status}`);
+    const payload = await res.json();
+    if (String(state.libraryId) !== id) return;
+    beginReplay(payload, trace);
+  } catch {
+    if (state.sourceTab === 'trace' && String(state.libraryId) === id) {
+      toast('warn', 'This session’s drawing could not be replayed. The canvas is unchanged.');
+    }
+  } finally {
+    state.replay.loading = false;
+    syncReplayControls();
+    updateControls();
+  }
+}
+
+function beginReplay(payload, trace) {
+  const frames = payload && Array.isArray(payload.frames) ? payload.frames : [];
+  if (!frames.length) {
+    toast('warn', 'This session has no saved drawing frames to replay.');
+    return;
+  }
+  if (!state.finalSvg) return;
+
+  state.replay.running = true;
+  state.replay.frames = frames;
+  state.replay.tps = Number(payload.tps) > 0 ? Number(payload.tps) : 120;
+  state.replay.fullTrace = trace || '';
+  state.replay.finalSvg = state.finalSvg;
+  state.replay.applied = 0;
+  state.replay.shownChars = 0;
+  state.replay.startedAt = performance.now();
+  state.replay.raf = 0;
+
+  prepareFreshCanvas();
+  state.pendingOps.length = 0;
+  state.frameScheduled = false;
+  state.code = '';
+  state.codeChars = 0;
+  state.codeTruncated = false;
+  state.rawTrace = '';
+  state.rawTraceId = String(state.libraryId || '');
+  state.rawTraceTruncated = false;
+  state.traceReady = true;
+  dom.codePane.textContent = '';
+  setProgress(0);
+  dom.stage.classList.add('is-replaying');
+  dom.tracingTag.hidden = false;
+  if (dom.tracingText) dom.tracingText.textContent = 'replaying';
+  updateCodeMeta();
+  updateControls();
+  syncReplayControls();
+  announce('Replaying the saved drawing.');
+  state.replay.raf = window.requestAnimationFrame(tickReplay);
+}
+
+function tickReplay(now) {
+  const replay = state.replay;
+  if (!replay.running) return;
+  const speed = replay.speed || 1;
+  const target = ((now - replay.startedAt) / 1000) * replay.tps * speed;
+  while (replay.applied < replay.frames.length && replay.frames[replay.applied].n <= target) {
+    const frame = replay.frames[replay.applied];
+    replay.applied += 1;
+    if (Array.isArray(frame.ops) && frame.ops.length) enqueueOps(frame.ops);
+    const chars = Number(frame.c) || 0;
+    if (chars > replay.shownChars) {
+      const chunk = replay.fullTrace.slice(replay.shownChars, chars);
+      replay.shownChars = chars;
+      if (chunk) {
+        appendRawTrace(chunk);
+        appendCode(chunk);
+      }
+    }
+  }
+  setProgress(replay.frames.length ? replay.applied / replay.frames.length : 1);
+  if (replay.applied < replay.frames.length) {
+    replay.raf = window.requestAnimationFrame(tickReplay);
+  } else {
+    endReplay();
+  }
+}
+
+/* Put the cleaned document back on the canvas and the full stream back in the
+   pane, whether the replay finished, was stopped, or the tab changed. */
+function paintReplayResult() {
+  const replay = state.replay;
+  const finalSvg = replay.finalSvg || state.finalSvg;
+  if (finalSvg) {
+    try {
+      const root = parseSvgText(finalSvg);
+      swapStageRoot(root);
+      state.finalSvg = finalSvg;
+      state.stats.elements = countElements(root);
+    } catch {
+      /* keep the replayed tree rather than blanking the canvas */
+    }
+  }
+  const full = replay.fullTrace || '';
+  const pinned = codeIsPinned();
+  state.rawTrace = full;
+  state.code = full;
+  state.codeChars = full.length;
+  state.codeTruncated = false;
+  state.rawTraceTruncated = false;
+  state.traceReady = Boolean(full);
+  dom.codePane.textContent = full;
+  if (pinned) {
+    dom.sourceScroll.scrollTop = dom.sourceScroll.scrollHeight;
+  }
+  updateCodeMeta();
+  updateStatsUI();
+  updateCanvasMeta();
+}
+
+function endReplay() {
+  const replay = state.replay;
+  if (replay.raf) {
+    window.cancelAnimationFrame(replay.raf);
+    replay.raf = 0;
+  }
+  const hadReplay = Boolean(replay.running || replay.frames);
+  replay.running = false;
+  replay.loading = false;
+  if (!hadReplay) return;
+  flushPendingNow();
+  paintReplayResult();
+  replay.frames = null;
+  replay.applied = 0;
+  replay.shownChars = 0;
+  replay.fullTrace = '';
+  replay.finalSvg = '';
+  dom.stage.classList.remove('is-replaying');
+  dom.tracingTag.hidden = true;
+  setProgress(1);
+  updateControls();
+  syncSourceTabs();
+}
+
+function stopReplay() {
+  if (state.replay.loading) state.replay.loading = false;
+  if (state.replay.running) endReplay();
+  else {
+    syncReplayControls();
+    updateControls();
   }
 }
 
@@ -2411,6 +2715,10 @@ function resetOutputForRun() {
   state.codeChars = 0;
   state.codeTruncated = false;
 
+  state.liveIndicator = false;
+  if (dom.liveDot) dom.liveDot.hidden = true;
+  if (dom.traceTab) dom.traceTab.classList.remove('is-live');
+  clearSvgReady();
   resetCodePane();
   resetStatsUI();
   resetTimeline();
@@ -2530,6 +2838,7 @@ function handleJobHttpFailure(res) {
 
 async function startJob({ demo = false } = {}) {
   if (state.running || state.starting) return;
+  stopReplay();
   if (state.cancelPending) {
     toast('warn', 'Waiting for the previous trace to finish cancelling. Try again in a moment.');
     return;
@@ -2789,6 +3098,7 @@ function handleEvent(event) {
     case 'ops': {
       if (Array.isArray(event.ops) && event.ops.length) {
         markFirstToken();
+        syncLiveIndicator();
         enqueueOps(event.ops);
         updateCanvasMeta();
       }
@@ -2802,6 +3112,7 @@ function handleEvent(event) {
       const nodes = num(event.nodes, state.stats.elements);
       const bytes = num(event.bytes, state.stats.bytes);
       if (tokens > 0) markFirstToken();
+      syncLiveIndicator();
       state.stats.tokens = Math.max(state.stats.tokens, tokens);
       state.stats.tps = tps > 0 ? tps : state.stats.tps;
       state.stats.bytes = bytes > 0 ? bytes : state.stats.bytes;
@@ -2820,6 +3131,7 @@ function handleEvent(event) {
     case 'code': {
       if (typeof event.text === 'string' && event.text) {
         markFirstToken();
+        syncLiveIndicator();
         appendRawTrace(event.text);
         appendCode(event.text);
       }
@@ -2932,6 +3244,7 @@ function handleDone(event) {
   }
   state.traceReady = Boolean(state.rawTrace);
   setSourceTab('svg');
+  if (state.finalSvg) flashSvgReady();
   if (state.libraryId) {
     renderSessionMeta({
       id: state.libraryId,
@@ -3169,6 +3482,7 @@ function finalizeRun() {
   }
 
   state.running = false;
+  syncLiveIndicator();
   stopClock();
 
   const reader = state.reader;
@@ -4370,6 +4684,8 @@ async function loadLibraryItem(item, button) {
     toast('warn', 'Cancel the current trace before restoring a session.');
     return;
   }
+  stopReplay();
+  clearSvgReady();
   if (!item || !item.id) return;
   if (button) button.disabled = true;
 
@@ -4600,6 +4916,7 @@ async function renameLibraryItem(item) {
 }
 
 function startNewSession() {
+  stopReplay();
   if (state.running || state.starting) {
     toast('warn', 'Cancel the current trace before starting a new session.');
     return;
@@ -5244,7 +5561,7 @@ function bindEvents() {
   });
   dom.sourceTabs.addEventListener('keydown', (event) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-    const tabs = [dom.svgTab, dom.traceTab].filter((tab) => !tab.hidden && !tab.disabled);
+    const tabs = [dom.traceTab, dom.svgTab].filter((tab) => !tab.hidden && !tab.disabled);
     if (!tabs.length) return;
     event.preventDefault();
     event.stopPropagation();
@@ -5260,12 +5577,24 @@ function bindEvents() {
   dom.copySourceBtn.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
-    const isTrace = state.sourceTab === 'trace';
-    copyText(
-      isTrace ? state.rawTrace : state.finalSvg,
-      isTrace ? 'Raw token trace copied to clipboard.' : 'SVG source copied to clipboard.',
-    );
+    copyText(state.finalSvg, 'SVG source copied to clipboard.');
   });
+  if (dom.replayPlayBtn) {
+    dom.replayPlayBtn.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (state.replay.running) stopReplay();
+      else startReplay();
+    });
+  }
+  for (const btn of dom.replaySpeedBtns) {
+    btn.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (state.replay.running || state.replay.loading) return;
+      setReplaySpeed(btn.dataset.speed);
+    });
+  }
   dom.sourceDetails.addEventListener('toggle', () => {
     if (dom.sourceDetails.open && currentSourceText()) {
       window.setTimeout(() => {
@@ -5441,6 +5770,13 @@ function bindEvents() {
 
 function init() {
   live = createLiveSvg(dom.liveSvg);
+  state.replay.speed = readReplaySpeed();
+  for (const btn of dom.replaySpeedBtns) {
+    btn.setAttribute(
+      'aria-pressed',
+      String(Number(btn.dataset.speed) === state.replay.speed),
+    );
+  }
   bindEvents();
   syncDrawerA11y();
   setTemperatureFill();

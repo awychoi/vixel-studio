@@ -46,6 +46,8 @@ Drop, paste, or choose an image: PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC/HEIF, or 
 
 Source image, the repaired SVG, the raw token trace, and the run stats are stored per session, retrievable anytime.
 
+The inspector has two source views. **Live Stream** is the raw token feed, marked with a pulsing dot while tokens arrive; its play control replays a saved session on the canvas at 1×, 2× or 4× without invoking the model. **SVG** is the cleaned, validated document after repair, and it is the only view with Copy and Download, so raw markup is never exported by accident.
+
 ## Troubleshooting
 
 - `model_unavailable` means MLX or a checkpoint is missing. Run `uv sync --extra mlx`, then `uv run vixel fetch-model`.

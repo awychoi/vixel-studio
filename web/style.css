@@ -1980,6 +1980,9 @@ input[type="range"]::-moz-range-thumb {
 }
 
 .source-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 1px 7px;
   border: 0;
   border-radius: 3px;
@@ -1993,6 +1996,41 @@ input[type="range"]::-moz-range-thumb {
   transition: color var(--dur) var(--ease), background var(--dur) var(--ease);
 }
 
+.source-tab[hidden] {
+  display: none;
+}
+
+/* Tokens are arriving: a live dot on the tab is the only "this is a feed"
+   signal in the header, so it must read at 5 px. */
+.live-dot {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--live);
+  box-shadow: 0 0 0 0 rgba(126, 224, 184, .5);
+  animation: tracePulse 1.6s ease-out infinite;
+}
+
+.live-dot[hidden] {
+  display: none;
+}
+
+/* Cleanup finished: a check pops on the SVG tab, then fades on its own. */
+.svg-ready {
+  display: inline-flex;
+  color: var(--live);
+}
+
+.svg-ready[hidden] {
+  display: none;
+}
+
+.svg-ready.is-pop svg {
+  animation: readyPop 4s ease-out forwards;
+}
+
+
 .source-tab:hover {
   color: var(--text);
 }
@@ -2005,6 +2043,89 @@ input[type="range"]::-moz-range-thumb {
 .copy-source {
   width: 22px;
   height: 22px;
+}
+
+.copy-source[hidden] {
+  display: none;
+}
+
+/* Replay is owned by the Live Stream tab: play/pause plus a 1x/2x/4x choice.
+   The clock is client-side, so changing speed mid-replay costs nothing. */
+.replay-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  /* When the header wraps (Live Stream + meta + End leave no room), the
+     controls get their own row and sit flush right. */
+  margin-left: auto;
+}
+
+.replay-controls[hidden] {
+  display: none;
+}
+
+.replay-play {
+  width: 22px;
+  height: 22px;
+  color: var(--muted);
+}
+
+.replay-play .icon-stop {
+  display: none;
+}
+
+.replay-play.is-playing .icon-play {
+  display: none;
+}
+
+.replay-play.is-playing .icon-stop {
+  display: block;
+}
+
+.replay-speeds {
+  display: inline-flex;
+  gap: 1px;
+  padding: 1px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg-deep);
+}
+
+.replay-speed {
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted-2);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: .02em;
+  cursor: pointer;
+  transition: color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+
+.replay-speed:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.replay-speed[aria-pressed="true"] {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.replay-speed:disabled {
+  cursor: default;
+  opacity: .5;
+}
+
+/* Copy and downloads describe the cleaned document. While the Live Stream tab
+   is open they are hidden, so raw markup is never one click from the clipboard
+   or the disk. */
+body.source-live #downloadSvgBtn,
+body.source-live #downloadPngBtn,
+body.source-live #copyBtn {
+  display: none;
 }
 
 .source-pre {
@@ -3149,6 +3270,16 @@ body.is-dragging::after {
   100% { box-shadow: 0 0 0 0 rgba(126, 224, 184, 0); }
 }
 
+/* The cleanup check: pop in, hold, fade. Four seconds is long enough to catch
+   the eye after a 60-second trace without becoming permanent chrome. */
+@keyframes readyPop {
+  0% { opacity: 0; transform: scale(.3); }
+  8% { opacity: 1; transform: scale(1.18); }
+  16% { transform: scale(1); }
+  72% { opacity: 1; }
+  100% { opacity: 0; transform: scale(1); }
+}
+
 @keyframes borderSweep {
   0% { background-position: 0% 50%; }
   100% { background-position: 260% 50%; }
@@ -3884,6 +4015,16 @@ body.is-dragging::after {
   .copy-source {
     width: 44px;
     height: 44px;
+  }
+
+  .replay-play {
+    width: 36px;
+    height: 36px;
+  }
+
+  .replay-speed {
+    min-width: 30px;
+    min-height: 30px;
   }
 
   .toast-close {
