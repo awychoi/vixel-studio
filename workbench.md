@@ -12,6 +12,6 @@ link:
 
 ## What it is
 
-Vixel Studio is a local Apple Silicon GUI for Unlimited-SVG. It includes a model picker, a session manager with rerun, and live SVG streaming.
+Vixel Studio is a local Apple Silicon GUI for Unlimited-SVG. It includes a model picker, model converter, a session manager with rerun and replay, SVG editor, and live SVG streaming.
 
-Drop in an image and hit Trace Image to watch it convert to SVG bit by bit as the model draws. Runs at over 100 tokens/sec on an M1 Max.
+Drop in an image and hit Trace to watch it convert to SVG bit by bit as the model draws. Runs at over 100 tokens/sec on an M1 Max.
