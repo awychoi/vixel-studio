@@ -707,12 +707,6 @@ export function previewMetaText({
   return size || 'preparing preview…';
 }
 
-/** The rail's source context label while a saved trace is on the canvas. */
-export function loadedSourceLabel(hasSource) {
-  return hasSource
-    ? 'Input from the loaded trace — tracing creates a new session'
-    : 'Input for the next run';
-}
 
 /**
  * The name shown on a session card. Sessions saved before naming existed fall
@@ -773,7 +767,7 @@ export function canvasFooterText({
   if (finalSvg) {
     return [
       `SVG ${size || 'unknown'}`,
-      `${fmt.number(elements)} elements`,
+      `${fmt.number(elements)} element${elements === 1 ? '' : 's'}`,
       invalid ? 'invalid SVG' : truncated ? 'well-formed XML (partial)' : 'valid SVG',
     ].join(' · ');
   }
@@ -1419,7 +1413,6 @@ export default {
   previewEndpointUnavailable,
   previewFailureCopy,
   previewMetaText,
-  loadedSourceLabel,
   formatSvgSize,
   MODEL_CANVAS_LABEL,
   canvasFooterText,

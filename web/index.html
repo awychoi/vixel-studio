@@ -97,10 +97,9 @@
         </div>
         <div class="image-error" id="previewError" role="alert" hidden></div>
         <p class="rail-note subtle" id="imageNote">2048² model input · EXIF handled locally · HEIC &amp; AVIF supported</p>
-        <p class="rail-note subtle" id="sourceFitNote" hidden>Letterboxed onto the 2048² model canvas.</p>
+        <p class="rail-note subtle" id="sourceFitNote" hidden>Letterboxed to 2048².</p>
         <p class="rail-alpha" id="alphaNote" hidden>Transparent areas are flattened onto white before tracing.</p>
-        <p class="rail-note subtle source-context" id="sourceContext" hidden>Input for the next run</p>
-        <div class="rail-notice" id="railNotice" role="status" aria-live="polite" hidden></div>
+                <div class="rail-notice" id="railNotice" role="status" aria-live="polite" hidden></div>
       </section>
 
       <section class="rail-section">
@@ -252,6 +251,10 @@
             <span class="pulse-dot" aria-hidden="true"></span>
             <span id="tracingText">tracing</span>
           </div>
+
+          <div class="preview-held" id="previewHeld" hidden>
+            <span aria-hidden="true">⚠</span> Preview held · last valid
+          </div>
         </div>
       </div>
 
@@ -378,22 +381,25 @@
 
       <section class="inspector-section source-section">
         <details class="source-details" id="sourceDetails" open>
-          <summary class="source-summary" aria-label="Code and live stream">
+          <summary class="source-summary" aria-label="Code and drawing">
             <span class="summary-chevron" aria-hidden="true">
               <svg viewBox="0 0 12 8" width="9" height="6" fill="none" stroke="currentColor" stroke-width="1.3"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
             </span>
             <div class="source-tabs" id="sourceTabs" role="tablist" aria-label="Code view">
-              <button type="button" class="source-tab" id="traceTab" role="tab" aria-selected="false" aria-controls="sourceScroll" tabindex="-1" hidden>
-                <span>Live Stream</span>
+              <button type="button" class="source-tab" id="traceTab" role="tab" title="Draw — raw model output as it streams" aria-selected="false" aria-controls="sourceScroll" tabindex="-1" hidden>
+                <span>Draw</span>
                 <span class="live-dot" id="liveDot" aria-hidden="true" hidden></span>
               </button>
-              <button type="button" class="source-tab is-active" id="svgTab" role="tab" aria-selected="true" aria-controls="sourceScroll" tabindex="0">
+              <button type="button" class="source-tab is-active" id="svgTab" role="tab" title="SVG — the cleaned, editable document" aria-selected="true" aria-controls="sourceScroll" tabindex="0">
                 <span>SVG</span>
+                <span class="edited-dot" id="editedDot" aria-hidden="true" hidden title="Edited draft — not saved to Sessions."></span>
+                <span class="sr-only" id="editedSr" hidden>Edited draft, not saved to Sessions.</span>
                 <span class="svg-ready" id="svgReady" aria-hidden="true" hidden>
                   <svg viewBox="0 0 12 12" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m2.2 6.3 2.4 2.4 5-5.4" stroke-linecap="round" stroke-linejoin="round"></path></svg>
                 </span>
               </button>
             </div>
+            <span class="edit-chip" id="editChip" hidden><span aria-hidden="true">✎</span> Editing</span>
             <span class="trace-attempt" id="traceAttempt" hidden></span>
             <span class="summary-meta" id="sourceMeta">0 chars</span>
             <button type="button" class="btn btn-tool source-jump" id="traceJumpBtn" aria-label="Jump to the end of the live stream" hidden title="Jump to the end of the live stream">End</button>
@@ -409,11 +415,36 @@
                 <button type="button" class="replay-speed" data-speed="4" aria-pressed="false" title="Replay at 4×">4×</button>
               </div>
             </div>
-            <button type="button" class="icon-btn copy-source" id="copySourceBtn" aria-label="Copy SVG source" disabled>
-              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"></rect><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke-linecap="round"></path></svg>
-            </button>
+            <div class="source-actions" id="sourceActions">
+              <button type="button" class="btn btn-tool source-edit" id="editSvgBtn" aria-label="Edit SVG source" title="Edit the SVG — a draft that previews live and is not saved to Sessions" hidden>
+                <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M3 11.5 11.4 3l1.6 1.6L4.5 13 3 13.4z" stroke-linecap="round" stroke-linejoin="round"></path><path d="m9.8 4.6 1.6 1.6" stroke-linecap="round"></path></svg>
+                Edit
+              </button>
+              <button type="button" class="icon-btn copy-source" id="copySourceBtn" aria-label="Copy SVG source" disabled>
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"></rect><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke-linecap="round"></path></svg>
+              </button>
+            </div>
           </summary>
           <pre class="source-pre" id="sourceScroll" role="tabpanel" aria-labelledby="svgTab" tabindex="0" aria-label="Final SVG document"><code id="codePane"></code></pre>
+          <div class="editor-wrap" id="editorWrap" hidden>
+            <p class="editor-draft" id="editorDraftNote" hidden>Draft · preview updates live · not saved to Sessions</p>
+            <p class="editor-sanitize" id="editorSanitize" hidden></p>
+            <div class="editor-error" id="editorError" role="group" hidden>
+              <span class="editor-error-mark" aria-hidden="true">!</span>
+              <span class="editor-error-text" id="editorErrorText"></span>
+              <button type="button" class="btn btn-tool editor-jump" id="editorJumpBtn">Jump</button>
+            </div>
+            <div class="editor-host" id="editorHost"></div>
+            <div class="editor-status" id="editorStatus">
+              <span class="editor-state"><span class="editor-state-dot" id="editorStateDot" aria-hidden="true"></span><span id="editorValid">Valid</span></span>
+              <span class="editor-meta" id="editorMeta"></span>
+              <span class="editor-actions">
+                <button type="button" class="btn btn-tool editor-revert" id="editorRevertBtn" title="Discard all edits and restore the loaded SVG" hidden>Revert</button>
+                <button type="button" class="btn btn-tool editor-done" id="editorDoneBtn" aria-keyshortcuts="Meta+Enter" aria-describedby="sourceEditHelp" hidden>Done</button>
+              </span>
+            </div>
+          </div>
+          <p class="sr-only" id="sourceEditHelp">SVG source. Read-only until you press Edit. Drafts preview valid, sanitized changes after a short pause; invalid XML keeps the last valid preview. In edit mode, Command-Enter or Escape finishes, and Revert restores the loaded document. Edits are not saved to Sessions; export to keep them.</p>
         </details>
       </section>
 
@@ -619,6 +650,8 @@
   window.__vixelBootTimer = timer;
 })();
 </script>
+<div class="edit-hover-box" id="editHoverBox" hidden aria-hidden="true"></div>
+
 <script type="module" src="/static/app.js"></script>
 </body>
 </html>

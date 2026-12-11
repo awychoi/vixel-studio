@@ -10,6 +10,7 @@ import { FALLBACK_VIEWBOX } from './lib.js';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const BLOCKED_TAGS = new Set([
   'script',
+  'style',
   'foreignobject',
   'iframe',
   'object',

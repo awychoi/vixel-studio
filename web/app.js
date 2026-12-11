@@ -31,7 +31,6 @@ import {
   libraryDeleteLabel,
   libraryModelName,
   libraryOpenLabel,
-  loadedSourceLabel,
   modelChipFromHealth,
   modelConvertFailureCopy,
   modelName,
@@ -61,6 +60,9 @@ import {
   VALIDITY_HELP,
 } from './lib.js';
 import { createLiveSvg } from './live.js';
+import { createSvgEditor } from './editor.js';
+import { buildSvgMap, elementForLine, lineForElement } from './svgmap.js';
+import DOMPurify from './vendor/purify.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const MAX_CODE_CHARS = 400_000;
@@ -127,7 +129,6 @@ const dom = {
   sourceFitNote: byId('sourceFitNote'),
   previewError: byId('previewError'),
   alphaNote: byId('alphaNote'),
-  sourceContext: byId('sourceContext'),
   tempRange: byId('tempRange'),
   tempOut: byId('tempOut'),
   tempHint: byId('tempHint'),
@@ -228,6 +229,25 @@ const dom = {
   svgTab: byId('svgTab'),
   traceTab: byId('traceTab'),
   copySourceBtn: byId('copySourceBtn'),
+  editSvgBtn: byId('editSvgBtn'),
+  editChip: byId('editChip'),
+  editedDot: byId('editedDot'),
+  editedSr: byId('editedSr'),
+  editorWrap: byId('editorWrap'),
+  editorHost: byId('editorHost'),
+  editorStatus: byId('editorStatus'),
+  editorStateDot: byId('editorStateDot'),
+  editorValid: byId('editorValid'),
+  editorMeta: byId('editorMeta'),
+  editorError: byId('editorError'),
+  editorErrorText: byId('editorErrorText'),
+  editorJumpBtn: byId('editorJumpBtn'),
+  editorSanitize: byId('editorSanitize'),
+  editorDraftNote: byId('editorDraftNote'),
+  editorRevertBtn: byId('editorRevertBtn'),
+  editorDoneBtn: byId('editorDoneBtn'),
+  previewHeld: byId('previewHeld'),
+  editHoverBox: byId('editHoverBox'),
 
   library: byId('library'),
   librarySub: byId('librarySub'),
@@ -355,6 +375,27 @@ const state = {
     shownChars: 0,
     startedAt: 0,
     raf: 0,
+  },
+  // In-place SVG editing. `original` is the document as produced/loaded; the
+  // dirty state compares the draft against it, so Revert can undo every edit
+  // made since the trace or session was opened.
+  editor: {
+    instance: null,
+    mounted: false,
+    editing: false,
+    original: '',
+    dirty: false,
+    valid: true,
+    error: null,
+    removed: 0,
+    pendingTimer: 0,
+    map: null,
+    hoverLine: null,
+    canvasHoverTimer: 0,
+    caretTimer: 0,
+    held: false,
+    lastErrorAnnounced: '',
+    cursor: { line: 1, column: 1 },
   },
   libraryId: '',
   libraryCount: 0,
@@ -551,7 +592,11 @@ function syncTruncationSurface() {
 }
 
 function updateCanvasMeta() {
-  dom.canvasMeta.textContent = canvasFooterText({
+  const held = Boolean(state.editor.mounted && !state.editor.valid);
+  const removedCount = state.editor.mounted ? state.editor.removed : 0;
+  dom.canvasMeta.textContent = held
+    ? `Preview held — showing last valid · ${fmt.number(state.stats.elements)} elements`
+    : `${canvasFooterText({
     running: state.running,
     finalSvg: Boolean(state.finalSvg),
     elements: state.stats.elements,
@@ -560,10 +605,15 @@ function updateCanvasMeta() {
     hasSource: Boolean(state.image || state.demoPreview || state.loadedSource || state.underlayWanted),
     viewBox: state.viewBox,
     sourceState: sourceCanvasState(),
-  });
-  dom.canvasMeta.title = state.finalSvg ? VALIDITY_HELP : '';
+  })}${removedCount > 0 ? ` · ${removedCount} item${removedCount === 1 ? '' : 's'} removed` : ''}`;
+  dom.canvasMeta.title = held
+    ? 'The draft has a validation error. The canvas shows the last valid SVG; exports are disabled.'
+    : state.finalSvg
+      ? VALIDITY_HELP
+      : '';
   if (dom.validityHelp) dom.validityHelp.textContent = VALIDITY_HELP;
   syncCanvasDot();
+  if (held) dom.canvasDot.dataset.state = 'warn';
   syncStreamHint();
   syncTruncationSurface();
 }
@@ -588,9 +638,15 @@ function announce(message) {
 
 function toast(kind, message, title = '', options = {}) {
   if (!message) return;
+  if (options.editor) {
+    for (const previous of document.querySelectorAll('.toast[data-editor="true"]')) {
+      previous.remove();
+    }
+  }
   const el = document.createElement('div');
   el.className = 'toast';
   el.dataset.kind = kind;
+  if (options.editor) el.dataset.editor = 'true';
   if (options.silent) {
     // Terminal trace copy is duplicated by #announcer. Keep the visual toast
     // but remove it (and its dismiss control) from the accessibility tree.
@@ -997,17 +1053,19 @@ function updateControls() {
         ? 'Trace as new session'
         : 'Trace image';
 
-  const hasExport = (hasSvg || Boolean(state.draftSvg)) && !replaying;
+  const editorHeld = state.editor.mounted && !state.editor.valid;
+  const hasExport = (hasSvg || Boolean(state.draftSvg)) && !replaying && !editorHeld;
   dom.downloadSvgBtn.disabled = !hasExport;
   dom.downloadPngBtn.disabled = !hasExport;
   dom.copyBtn.disabled = !hasExport;
   const sourceText = currentSourceText();
-  dom.copySourceBtn.disabled = !sourceText;
-  dom.copySourceBtn.title = sourceText
-    ? state.sourceTab === 'trace'
-      ? 'Copy raw token trace'
-      : 'Copy SVG source'
-    : 'No source yet';
+  const heldDraft = Boolean(state.editor.mounted && !state.editor.valid);
+  dom.copySourceBtn.disabled = !sourceText || heldDraft;
+  dom.copySourceBtn.title = heldDraft
+    ? 'Preview held — fix the error before copying'
+    : sourceText
+      ? 'Copy SVG source'
+      : 'No source yet';
 
   let reason = 'Start trace (⌘↵)';
   if (running) reason = 'A trace is in progress';
@@ -1031,6 +1089,7 @@ function updateControls() {
 
   syncTokenControl();
   syncModelsControls();
+  syncEditorControls();
 }
 
 /**
@@ -1310,7 +1369,6 @@ function clearLoadedTraceView() {
   state.loadedTraceId = '';
   state.loadedTraceTitle = '';
   releaseLoadedSource();
-  if (dom.sourceContext) dom.sourceContext.hidden = true;
 }
 
 function releaseImage() {
@@ -1608,6 +1666,12 @@ function updateFileUI() {
   const demoSource = !fileSource && state.demoPreview ? state.demoPreview : null;
   const loadedSource = !fileSource && !demoSource && state.loadedSource ? state.loadedSource : null;
   const source = fileSource || demoSource || loadedSource;
+  const sourceWidth = source
+    ? Number(fileSource ? (state.preview.width || fileSource.width || 0) : source.width || 0)
+    : 0;
+  const sourceHeight = source
+    ? Number(fileSource ? (state.preview.height || fileSource.height || 0) : source.height || 0)
+    : 0;
   const has = Boolean(source);
   syncEmptyState();
 
@@ -1618,17 +1682,16 @@ function updateFileUI() {
   dzPreview.hidden = !has;
   dom.clearFile.hidden = !fileSource;
   dom.imageNote.hidden = has;
-  if (dom.sourceFitNote) dom.sourceFitNote.hidden = !has;
+  if (dom.sourceFitNote) {
+    const square = sourceWidth > 0 && sourceHeight > 0 && Math.abs(sourceWidth - sourceHeight) <= 1;
+    dom.sourceFitNote.hidden = !has || square;
+  }
 
   const showAlpha = Boolean(
     fileSource && state.preview.status === 'ready' && state.preview.alpha,
   );
   dom.alphaNote.hidden = !showAlpha;
   dom.alphaNote.textContent = ALPHA_NOTE;
-
-  const showContext = Boolean(state.loadedTraceId) && !fileSource && !demoSource;
-  dom.sourceContext.hidden = !showContext;
-  if (showContext) dom.sourceContext.textContent = loadedSourceLabel(Boolean(loadedSource));
 
   if (!has) {
     dom.previewImg.removeAttribute('src');
@@ -1863,6 +1926,23 @@ function countElements(root) {
   }
 }
 
+/** Remove CSS that could restyle the host. Returns the number of removals. */
+function hardenSvgRoot(root) {
+  if (!root) return 0;
+  let removed = 0;
+  for (const el of Array.from(root.querySelectorAll('style'))) {
+    el.remove();
+    removed += 1;
+  }
+  for (const el of [root, ...root.querySelectorAll('*')]) {
+    if (el.hasAttribute && el.hasAttribute('style')) {
+      el.removeAttribute('style');
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
 function parseSvgText(text) {
   if (typeof text !== 'string' || !text.trim()) {
     throw new Error('The SVG is empty.');
@@ -1957,7 +2037,7 @@ function syncSourceTabs() {
   dom.sourceScroll.setAttribute('aria-labelledby', traceSelected ? 'traceTab' : 'svgTab');
   dom.sourceScroll.setAttribute(
     'aria-label',
-    traceSelected ? 'Live model token stream' : 'Final SVG document',
+    traceSelected ? 'Live drawing stream' : 'Final SVG document',
   );
   dom.sourceScroll.classList.toggle('is-trace', traceSelected);
   if (dom.traceJumpBtn) dom.traceJumpBtn.hidden = !traceSelected;
@@ -1977,6 +2057,7 @@ function syncSourceTabs() {
   }
   syncLiveIndicator();
   syncReplayControls();
+  syncEditorControls();
 }
 
 function updateCodeMeta() {
@@ -1989,19 +2070,16 @@ function updateCodeMeta() {
     const capped = state.sourceTab === 'trace' && state.rawTraceTruncated;
     dom.sourceMeta.textContent = `${fmt.number(chars)} chars${capped && chars ? ' · capped' : ''}`;
   }
-  dom.copySourceBtn.disabled = !chars;
-  dom.copySourceBtn.title = chars
-    ? state.sourceTab === 'trace'
-      ? 'Copy raw token trace'
-      : 'Copy SVG source'
-    : 'No source yet';
+  const heldCopy = Boolean(state.editor.mounted && !state.editor.valid);
+  dom.copySourceBtn.disabled = !chars || heldCopy;
+  dom.copySourceBtn.title = heldCopy
+    ? 'Preview held — fix the error before copying'
+    : chars
+      ? 'Copy SVG source'
+      : 'No source yet';
   dom.copySourceBtn.setAttribute(
     'aria-label',
-    chars
-      ? state.sourceTab === 'trace'
-        ? 'Copy raw token trace'
-        : 'Copy SVG source'
-      : 'No source yet',
+    heldCopy ? 'Preview held, copy disabled' : chars ? 'Copy SVG source' : 'No source yet',
   );
   dom.copyBtn.disabled = !(state.code || state.finalSvg);
 }
@@ -2010,6 +2088,7 @@ function renderSourcePane() {
   dom.codePane.textContent = currentSourceText();
   dom.sourceScroll.scrollTop = 0;
   updateCodeMeta();
+  syncEditorSurface();
 }
 
 function abortTraceFetch() {
@@ -2145,8 +2224,9 @@ async function loadSessionTrace(id) {
 
 function setSourceTab(tab, { focus = false } = {}) {
   const next = tab === 'trace' && sourceTraceAvailable() ? 'trace' : 'svg';
+  if (next !== 'svg' && state.editor.editing) closeEditorForNavigation();
   if (next === 'svg') clearSvgReady();
-  // Replay controls live on the Live Stream tab; leaving it stops the replay
+  // Replay controls live on the Draw tab; leaving it stops the replay
   // rather than orphaning an animation with no visible stop button.
   if (next !== 'trace' && state.replay.running) stopReplay();
   state.sourceTab = next;
@@ -2333,6 +2413,7 @@ function beginReplay(payload, trace) {
   state.traceReady = true;
   dom.codePane.textContent = '';
   setProgress(0);
+  dom.canvasMeta.textContent = 'Replaying — showing frames';
   dom.stage.classList.add('is-replaying');
   dom.tracingTag.hidden = false;
   if (dom.tracingText) dom.tracingText.textContent = 'replaying';
@@ -2378,6 +2459,7 @@ function paintReplayResult() {
   if (finalSvg) {
     try {
       const root = parseSvgText(finalSvg);
+      hardenSvgRoot(root);
       swapStageRoot(root);
       state.finalSvg = finalSvg;
       state.stats.elements = countElements(root);
@@ -2434,6 +2516,859 @@ function stopReplay() {
     updateControls();
   }
 }
+
+/* ------------------------------------------------------------------ */
+/* SVG source editor                                                   */
+/* ------------------------------------------------------------------ */
+
+const EDIT_DEBOUNCE_MS = 250;
+const EDIT_MAX_CHARS = 80_000;
+const EDIT_MAX_DEPTH = 160;
+const SVG_EDIT_TAGS = new Set(
+  [
+    'svg','g','defs','symbol','use','path','rect','circle','ellipse','line',
+    'polyline','polygon','text','tspan','textpath','title','desc','style',
+    'lineargradient','radialgradient','stop','pattern','clippath','mask',
+    'filter','fegaussianblur','feoffset','feblend','fecolormatrix','femerge',
+    'femergenode','fecomposite','feflood','feturbulence','fedisplacementmap',
+    'femorphology','fedropshadow','marker','image',
+  ],
+);
+
+
+
+function svgEditorAvailable() {
+  return Boolean(
+    state.sourceTab === 'svg' &&
+      state.finalSvg &&
+      state.finalSvg.length <= EDIT_MAX_CHARS &&
+      !state.running &&
+      !state.starting &&
+      !state.replay.running &&
+      !state.replay.loading,
+  );
+}
+
+/** Remember the document this edit session started from, for Revert and dirty. */
+function resetEditorIdentity(text) {
+  state.editor.original = String(text || '');
+  state.editor.dirty = false;
+  state.editor.valid = true;
+  state.editor.error = null;
+  state.editor.removed = 0;
+  syncEditedMark();
+}
+
+function syncEditedMark() {
+  const dirty = Boolean(state.editor.dirty);
+  if (dom.editedDot) dom.editedDot.hidden = !dirty;
+  if (dom.editedSr) dom.editedSr.hidden = !dirty;
+}
+
+function destroyEditor() {
+  if (state.editor.pendingTimer) {
+    window.clearTimeout(state.editor.pendingTimer);
+    state.editor.pendingTimer = 0;
+  }
+  if (state.editor.instance) {
+    try {
+      state.editor.instance.destroy();
+    } catch {
+      /* detached editor */
+    }
+    state.editor.instance = null;
+  }
+  state.editor.mounted = false;
+  state.editor.editing = false;
+  state.editor.map = null;
+  state.editor.hoverLine = null;
+  if (dom.editorHost) dom.editorHost.replaceChildren();
+  if (dom.editorWrap) {
+    dom.editorWrap.hidden = true;
+    dom.editorWrap.classList.remove('is-invalid', 'is-dirty');
+  }
+  if (dom.editorError) dom.editorError.hidden = true;
+  if (dom.editorSanitize) dom.editorSanitize.hidden = true;
+  if (dom.previewHeld) dom.previewHeld.hidden = true;
+  if (dom.sourceScroll) dom.sourceScroll.hidden = false;
+  hideHoverHighlight();
+  syncEditorControls();
+}
+
+function syncEditorSurface() {
+  if (state.sourceTab === 'svg' && state.finalSvg && !state.running && !state.starting) {
+    mountSvgEditor();
+    return;
+  }
+  if (state.editor.editing) return;
+  if (state.editor.instance) {
+    destroyEditor();
+    return;
+  }
+  if (dom.editorWrap) dom.editorWrap.hidden = true;
+  if (dom.sourceScroll) dom.sourceScroll.hidden = false;
+  syncEditorControls();
+}
+
+function mountSvgEditor() {
+  if (!svgEditorAvailable()) return;
+  if (!state.editor.instance) {
+    state.editor.instance = createSvgEditor({
+      parent: dom.editorHost,
+      doc: state.finalSvg,
+      onChange: handleEditorChange,
+      onHoverLine: handleEditorHover,
+      onCursor: handleEditorCursor,
+      onSubmit: doneEditing,
+      onTooLarge: (limit) => toast('warn', `That document is too large to edit (max ${fmt.number(limit)} characters).`, 'Too large', { editor: true }),
+      onTooDeep: (limit) => toast('warn', `That document nests too deeply to edit (max ${limit} levels).`, 'Too deep', { editor: true }),
+      maxChars: EDIT_MAX_CHARS,
+      maxDepth: EDIT_MAX_DEPTH,
+      editable: false,
+    });
+    if (!state.editor.original) resetEditorIdentity(state.finalSvg);
+  } else if (!state.editor.editing) {
+    state.editor.instance.setDoc(state.finalSvg);
+    state.editor.instance.setEditable(false);
+  }
+  state.editor.mounted = true;
+  if (dom.sourceScroll) dom.sourceScroll.hidden = true;
+  if (dom.editorWrap) dom.editorWrap.hidden = false;
+  state.editor.map = buildSvgMap(dom.liveSvg, state.editor.instance.getValue());
+  updateEditorStatus();
+  syncEditorControls();
+}
+
+function syncEditorControls() {
+  const editing = state.editor.editing;
+  if (dom.editChip) dom.editChip.hidden = !editing;
+  if (dom.sourceTabs) dom.sourceTabs.hidden = editing;
+  if (dom.sourceMeta) dom.sourceMeta.hidden = editing;
+  if (dom.editSvgBtn) {
+    dom.editSvgBtn.hidden = editing || !(state.sourceTab === 'svg' && state.finalSvg);
+    dom.editSvgBtn.disabled = !svgEditorAvailable();
+  }
+  if (dom.editorRevertBtn) dom.editorRevertBtn.hidden = !editing;
+  if (dom.editorDoneBtn) {
+    dom.editorDoneBtn.hidden = !editing;
+    dom.editorDoneBtn.disabled = editing && !state.editor.valid;
+  }
+}
+
+function enterEditMode() {
+  if (!svgEditorAvailable() || state.editor.editing) return;
+  mountSvgEditor();
+  if (!state.editor.instance) return;
+  state.editor.editing = true;
+  state.editor.valid = true;
+  state.editor.error = null;
+  state.editor.removed = 0;
+  if (dom.editorError) dom.editorError.hidden = true;
+  if (dom.editorSanitize) dom.editorSanitize.hidden = true;
+  if (dom.previewHeld) dom.previewHeld.hidden = true;
+  state.editor.instance.setEditable(true);
+  syncEditorControls();
+  updateEditorStatus();
+  state.editor.instance.focus();
+  window.requestAnimationFrame(() => {
+    try {
+      dom.editorWrap?.scrollIntoView({ block: 'nearest' });
+    } catch {
+      /* detached inspector */
+    }
+  });
+  announce('Editing the SVG source.');
+}
+
+/** Recreate the CodeMirror view. Reconfiguring history does not clear the
+ * undo stack (the field is a module singleton), but a fresh view always does,
+ * so leaving edit mode cannot resurrect a discarded draft with Cmd+Z. */
+function rebuildEditorView() {
+  const shouldMount =
+    state.sourceTab === 'svg' && Boolean(state.finalSvg) && !state.running && !state.starting;
+  destroyEditor();
+  if (shouldMount) mountSvgEditor();
+}
+
+function flushEditorDraft() {
+  if (!state.editor.pendingTimer) return;
+  window.clearTimeout(state.editor.pendingTimer);
+  state.editor.pendingTimer = 0;
+  if (state.editor.instance) applyEditorDraft(state.editor.instance.getValue());
+}
+
+function doneEditing() {
+  if (!state.editor.editing) return;
+  flushEditorDraft();
+  if (!state.editor.valid) {
+    jumpToEditorError();
+    announce('Fix the SVG error before finishing.');
+    return;
+  }
+  state.editor.editing = false;
+  disarmRevert();
+  rebuildEditorView();
+  syncEditorControls();
+  updateEditorStatus();
+  toast('info', 'Draft applied — this window only. Export to keep it.', 'Draft applied', { editor: true });
+  dom.svgTab?.focus({ preventScroll: true });
+}
+
+function restoreOriginalDocument() {
+  const original = state.editor.original;
+  if (!original || !state.editor.instance) return;
+  state.editor.instance.setDoc(original);
+  let root = null;
+  try {
+    const parsed = new DOMParser().parseFromString(original, 'image/svg+xml');
+    if (!parsed.querySelector('parsererror')) root = parsed.documentElement;
+  } catch {
+    root = null;
+  }
+  if (!root || String(root.localName || '').toLowerCase() !== 'svg') {
+    restoreEditorDoc(original);
+    return;
+  }
+  swapStageRoot(document.importNode(root, true));
+  state.finalSvg = original;
+  state.validated = true;
+  state.invalid = false;
+  state.stats.elements = countElements(dom.liveSvg);
+  state.stats.bytes = artifactTelemetry(original).bytes;
+  state.editor.valid = true;
+  state.editor.error = null;
+  state.editor.removed = 0;
+  state.editor.dirty = false;
+  state.editor.map = buildSvgMap(dom.liveSvg, original);
+  hideEditorError();
+  hidePreviewHeld();
+  showSanitizer(0);
+  syncEditedMark();
+  updateEditorStatus();
+  updateStatsUI();
+  updateCanvasMeta();
+  updateCodeMeta();
+  updateControls();
+}
+
+function revertEditing() {
+  if (!state.editor.editing) return;
+  // Revert throws away every edit: require a second, deliberate click.
+  if (!revertArmed) {
+    revertArmed = true;
+    if (dom.editorRevertBtn) {
+      dom.editorRevertBtn.textContent = 'Confirm revert';
+      dom.editorRevertBtn.title = 'Click again to discard all edits and restore the loaded SVG';
+    }
+    revertTimer = window.setTimeout(disarmRevert, 3500);
+    announce('Press Revert again to discard all edits and restore the loaded SVG.');
+    return;
+  }
+  disarmRevert();
+  restoreOriginalDocument();
+  state.editor.dirty = false;
+  state.editor.editing = false;
+  rebuildEditorView();
+  syncEditorControls();
+  updateEditorStatus();
+  toast('info', 'Reverted to the document as it was loaded.', 'Edits reverted', { editor: true });
+  dom.svgTab?.focus({ preventScroll: true });
+}
+
+/** Leaving the editor for another view/session: keep valid work, drop a broken draft. */
+function closeEditorForNavigation({ announce: announceApplied = false } = {}) {
+  if (!state.editor.editing) return;
+  flushEditorDraft();
+  const dropped = !state.editor.valid;
+  const applied = !dropped && state.editor.dirty;
+  if (dropped) {
+    if (state.editor.instance) state.editor.instance.setDoc(state.finalSvg);
+    state.editor.valid = true;
+    state.editor.error = null;
+    state.editor.dirty = state.finalSvg !== state.editor.original;
+    hideEditorError();
+    hidePreviewHeld();
+    syncEditedMark();
+    updateCanvasMeta();
+    updateControls();
+  }
+  state.editor.editing = false;
+  if (state.sourceTab === 'svg') rebuildEditorView();
+  else if (state.editor.instance) state.editor.instance.setEditable(false);
+  syncEditorControls();
+  updateEditorStatus();
+  if (dropped) {
+    toast('warn', 'Unapplied changes were discarded. The canvas kept the last valid SVG.', 'Draft discarded', { editor: true });
+  } else if (announceApplied && applied) {
+    toast('info', 'Draft applied — this window only. Export to keep it.', 'Draft applied', { editor: true });
+  }
+}
+
+function restoreEditorDoc(text) {
+  if (!state.editor.instance) return;
+  state.editor.instance.setDoc(text);
+  applyEditorDraft(text);
+}
+
+let revertArmed = false;
+let revertTimer = 0;
+
+function disarmRevert() {
+  revertArmed = false;
+  if (revertTimer) {
+    window.clearTimeout(revertTimer);
+    revertTimer = 0;
+  }
+  if (dom.editorRevertBtn) {
+    dom.editorRevertBtn.textContent = 'Revert';
+    dom.editorRevertBtn.title = 'Discard all edits and restore the loaded SVG';
+  }
+}
+
+function handleEditorChange(text) {
+  if (!state.editor.editing) return;
+  // Dirty must flip on the keystroke, not after the debounce: navigation can
+  // happen inside the 250ms window and would otherwise skip the discard guard.
+  state.editor.dirty = text !== state.editor.original;
+  if (dom.editedDot) dom.editedDot.hidden = !state.editor.dirty;
+  if (state.editor.pendingTimer) window.clearTimeout(state.editor.pendingTimer);
+  state.editor.pendingTimer = window.setTimeout(() => {
+    state.editor.pendingTimer = 0;
+    applyEditorDraft(text);
+  }, EDIT_DEBOUNCE_MS);
+}
+
+function handleEditorCursor(line, column) {
+  state.editor.cursor = { line, column };
+  if (state.editor.mounted) updateEditorStatus();
+  if (!state.editor.editing || !state.editor.map) return;
+  if (state.editor.caretTimer) window.clearTimeout(state.editor.caretTimer);
+  state.editor.caretTimer = window.setTimeout(() => {
+    state.editor.caretTimer = 0;
+    const current = state.editor.cursor.line;
+    if (!state.editor.editing || !state.editor.map) return;
+    const element = elementForLine(state.editor.map, current);
+    if (!element) {
+      hideHoverHighlight();
+      return;
+    }
+    setEditorHoverLine(lineForElement(state.editor.map, element) || current);
+    showHoverHighlight(element);
+  }, 420);
+}
+
+/* ---------------------------------------------------------------- parse */
+
+function parserErrorInfo(text) {
+  const match = /error on line (\d+) at column (\d+):\s*([^\n]+)/i.exec(text || '');
+  if (match) {
+    return {
+      line: Number(match[1]),
+      column: Number(match[2]),
+      message: match[3].trim().slice(0, 220),
+    };
+  }
+  const where = /line (\d+) at column (\d+)/i.exec(text || '');
+  const line = text
+    .split('\n')
+    .map((part) => part.trim())
+    .find((part) => part && !/^this page contains/i.test(part) && !/^below is a rendering/i.test(part));
+  return {
+    line: where ? Number(where[1]) : null,
+    column: where ? Number(where[2]) : null,
+    message: (line || 'The SVG is not well-formed XML.').slice(0, 220),
+  };
+}
+
+function invalidSvg(message, line = null, column = null) {
+  return { ok: false, error: { line, column, message } };
+}
+
+function validateEditedSvg(text) {
+  const source = String(text || '');
+  if (!source.trim()) return invalidSvg('The document is empty.');
+
+  let parsed;
+  try {
+    parsed = new DOMParser().parseFromString(source, 'image/svg+xml');
+  } catch {
+    return invalidSvg('The XML could not be parsed.');
+  }
+  const failure = parsed.querySelector('parsererror');
+  if (failure) return { ok: false, error: parserErrorInfo(failure.textContent || '') };
+  const root = parsed.documentElement;
+  if (!root || String(root.localName || '').toLowerCase() !== 'svg') {
+    return invalidSvg('The root element must be <svg>.', 1, 1);
+  }
+  if (root.namespaceURI && root.namespaceURI !== NS) {
+    return invalidSvg('The root <svg> must use the SVG namespace.', 1, 1);
+  }
+  if (!root.namespaceURI) root.setAttribute('xmlns', NS);
+
+  // Prune anything outside the SVG vocabulary before DOMPurify sees it: the
+  // HTML parser would break out of SVG at tags like <p>/<font>, and the server
+  // drops unknown elements anyway.
+  const prunedNames = [];
+  for (const el of Array.from(root.querySelectorAll('*'))) {
+    const name = String(el.localName || '').toLowerCase();
+    if (SVG_EDIT_TAGS.has(name)) continue;
+    prunedNames.push(name);
+    el.remove();
+  }
+
+  let serialized;
+  try {
+    serialized = new XMLSerializer().serializeToString(root);
+  } catch {
+    return invalidSvg('The SVG could not be serialized.');
+  }
+
+  let clean;
+  try {
+    clean = DOMPurify.sanitize(serialized, {
+      USE_PROFILES: { svg: true, svgFilters: true },
+      ADD_TAGS: ['style', 'use'],
+      // The server keeps ids; DOMPurify's DOM-clobbering guard would silently
+      // strip ids like "title" and break <use href="#title">. There are no
+      // form controls in the preview to clobber.
+      SANITIZE_DOM: false,
+      FORBID_TAGS: ['script', 'foreignObject'],
+    });
+  } catch {
+    return invalidSvg('The SVG could not be sanitized.');
+  }
+  const removedItems = Array.isArray(DOMPurify.removed)
+    ? DOMPurify.removed.filter((item) => {
+        if (!item) return false;
+        if (item.attribute) return true;
+        const el = item.element;
+        if (!el || el.nodeType !== 1) return false; // comments/PIs are not unsafe
+        const name = String(el.localName || el.nodeName || '').toLowerCase();
+        return !['body', 'head', 'html'].includes(name);
+      })
+    : [];
+
+  const cleanDoc = new DOMParser().parseFromString(clean, 'image/svg+xml');
+  if (cleanDoc.querySelector('parsererror')) {
+    return invalidSvg('The sanitized SVG could not be parsed.');
+  }
+  const cleanRoot = cleanDoc.documentElement;
+  if (!cleanRoot || String(cleanRoot.localName || '').toLowerCase() !== 'svg') {
+    return invalidSvg('Nothing safe is left after sanitizing.');
+  }
+  if (!cleanRoot.getAttribute('xmlns')) cleanRoot.setAttribute('xmlns', NS);
+
+  // <use> passes DOMPurify (it is load-bearing for these traces), then every
+  // reference is checked here so a local one can never whitelist an external
+  // one. Order-independent: the whole tree is inspected after sanitizing.
+  const hardenedNames = [];
+  for (const el of Array.from(cleanRoot.querySelectorAll('image'))) {
+    el.remove();
+    hardenedNames.push('image');
+  }
+  for (const el of Array.from(cleanRoot.querySelectorAll('style'))) {
+    el.remove();
+    hardenedNames.push('style');
+  }
+  for (const el of [cleanRoot, ...cleanRoot.querySelectorAll('*')]) {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name === 'style') {
+        el.removeAttribute(attr.name);
+        hardenedNames.push('style');
+        continue;
+      }
+      const value = attr.value || '';
+      if (/url\s*\(\s*['"]?\s*(?!#)/i.test(value)) {
+        el.removeAttribute(attr.name);
+        hardenedNames.push('url');
+        continue;
+      }
+      if ((name === 'href' || name.endsWith(':href') || name === 'src') && value && !value.startsWith('#')) {
+        el.removeAttribute(attr.name);
+        hardenedNames.push('url');
+      }
+    }
+  }
+  let unsafeUses = 0;
+  for (const el of Array.from(cleanRoot.querySelectorAll('use'))) {
+    const href = String(el.getAttribute('href') || '').trim();
+    const xlink = String(el.getAttribute('xlink:href') || '').trim();
+    if ([href, xlink].some((value) => value && !value.startsWith('#'))) {
+      unsafeUses += 1;
+      el.remove();
+    }
+  }
+  if (unsafeUses) {
+    removedItems.push({ element: { nodeType: 1, localName: 'use' } });
+  }
+  if (hardenedNames.length || prunedNames.length || unsafeUses) {
+    clean = new XMLSerializer().serializeToString(cleanRoot);
+  }
+
+  const removed = removedItems.length + hardenedNames.length + prunedNames.length;
+  const removedNames = [];
+  for (const item of removedItems) {
+    const name = item.attribute
+      ? String(item.attribute.name || '')
+      : String((item.element && (item.element.localName || item.element.nodeName)) || '');
+    if (name && !removedNames.includes(name)) removedNames.push(name);
+  }
+  if (unsafeUses && !removedNames.includes('use')) removedNames.push('use');
+  for (const name of [...hardenedNames, ...prunedNames]) {
+    if (name && !removedNames.includes(name)) removedNames.push(name);
+  }
+
+  if (
+    !cleanRoot.getAttribute('viewBox') &&
+    !(cleanRoot.getAttribute('width') && cleanRoot.getAttribute('height'))
+  ) {
+    return invalidSvg('Add a viewBox, or a width and height, so the canvas can scale it.', 1, 1);
+  }
+  return { ok: true, root: cleanRoot, text: clean, removed, removedNames };
+}
+
+function applyEditorDraft(text) {
+  const draft = String(text ?? '');
+  const wasValid = state.editor.valid;
+  const result = validateEditedSvg(draft);
+  if (!result.ok) {
+    state.editor.valid = false;
+    state.editor.error = result.error;
+    state.editor.dirty = draft !== state.editor.original;
+    syncEditedMark();
+    clearSanitizerNotice();
+    showPreviewHeld(true);
+    showEditorError(result.error);
+    updateEditorStatus();
+    updateCanvasMeta();
+    updateControls();
+    if (wasValid) {
+      window.requestAnimationFrame(() => {
+        try {
+          dom.editorStatus?.scrollIntoView({ block: 'nearest' });
+        } catch {
+          /* detached inspector */
+        }
+      });
+    }
+    return;
+  }
+  commitEditedSvg(draft, result);
+}
+
+function commitEditedSvg(draft, result) {
+  let root;
+  try {
+    root = document.importNode(result.root, true);
+    swapStageRoot(root);
+  } catch {
+    state.editor.valid = false;
+    state.editor.error = { line: null, column: null, message: 'The SVG could not be rendered.' };
+    showPreviewHeld(true);
+    showEditorError(state.editor.error);
+    updateEditorStatus();
+    return;
+  }
+
+  state.finalSvg = result.text;
+  state.validated = true;
+  state.invalid = false;
+  state.stats.elements = countElements(root);
+  const artifact = artifactTelemetry(result.text);
+  state.stats.bytes = artifact.bytes;
+  state.editor.valid = true;
+  state.editor.error = null;
+  state.editor.removed = result.removed;
+  state.editor.dirty = draft !== state.editor.original;
+  state.editor.map = buildSvgMap(dom.liveSvg, draft);
+  state.editor.hoverLine = null;
+
+  hideEditorError();
+  hidePreviewHeld();
+  showSanitizer(result.removed, result.removedNames || []);
+  syncEditedMark();
+  updateEditorStatus();
+  updateStatsUI();
+  updateCanvasMeta();
+  updateCodeMeta();
+  updateControls();
+}
+
+/* --------------------------------------------------------------- status */
+
+function setEditorAriaInvalid(invalid) {
+  const content = dom.editorHost ? dom.editorHost.querySelector('.cm-content') : null;
+  if (!content) return;
+  if (invalid) {
+    content.setAttribute('aria-invalid', 'true');
+    content.setAttribute('aria-errormessage', 'editorErrorText');
+  } else {
+    content.removeAttribute('aria-invalid');
+    content.removeAttribute('aria-errormessage');
+  }
+}
+
+function showEditorError(error) {
+  if (!dom.editorError || !dom.editorErrorText) return;
+  const where = error && error.line
+    ? `Line ${error.line}${error.column ? `:${error.column}` : ''}`
+    : 'Invalid SVG';
+  const message = (error && error.message) || 'The SVG could not be parsed.';
+  dom.editorErrorText.textContent = `${where} — ${message}`;
+  dom.editorError.hidden = false;
+  setEditorAriaInvalid(true);
+  const clean = message.replace(/[.。]+$/, '');
+  const spoken = `${where}. ${clean}. Preview held at the last valid SVG.`;
+  if (spoken !== state.editor.lastErrorAnnounced) {
+    state.editor.lastErrorAnnounced = spoken;
+    announce(spoken);
+  }
+}
+
+function hideEditorError() {
+  if (dom.editorError) dom.editorError.hidden = true;
+  setEditorAriaInvalid(false);
+  state.editor.lastErrorAnnounced = '';
+}
+
+function showPreviewHeld(held) {
+  const next = Boolean(held);
+  if (dom.previewHeld) dom.previewHeld.hidden = !next;
+  if (next === state.editor.held) return;
+  state.editor.held = next;
+  if (next) {
+    announce('Preview held: the draft has an XML error, so the canvas keeps the last valid SVG.');
+  } else {
+    announce(`Preview updated · ${fmt.number(state.stats.elements)} elements.`);
+  }
+}
+
+function hidePreviewHeld() {
+  showPreviewHeld(false);
+}
+
+function showSanitizer(count, names = []) {
+  if (!dom.editorSanitize) return;
+  if (!count) {
+    dom.editorSanitize.hidden = true;
+    dom.editorSanitize.textContent = '';
+    if (state.editor.sanitized > 0) announce('The draft is clean again.');
+    state.editor.sanitized = 0;
+    return;
+  }
+  const list = names.length ? `: ${names.join(', ')}` : '';
+  const visible = `${count} unsafe ${count === 1 ? 'item' : 'items'} removed from preview and export${list}. The draft is unchanged.`;
+  dom.editorSanitize.textContent = visible;
+  dom.editorSanitize.hidden = false;
+  if (state.editor.sanitizedMessage !== visible) {
+    state.editor.sanitizedMessage = visible;
+    announce(visible);
+  }
+  state.editor.sanitized = count;
+}
+
+function clearSanitizerNotice() {
+  if (!dom.editorSanitize) return;
+  dom.editorSanitize.hidden = true;
+  dom.editorSanitize.textContent = '';
+  state.editor.sanitized = 0;
+  state.editor.sanitizedMessage = '';
+}
+
+function updateEditorStatus() {
+  if (!dom.editorWrap) return;
+  const editing = state.editor.editing;
+  const valid = state.editor.valid;
+  const dirty = state.editor.dirty;
+  const removed = state.editor.removed || 0;
+  dom.editorWrap.classList.toggle('is-editing', editing);
+  dom.editorWrap.classList.toggle('is-invalid', !valid);
+  dom.editorWrap.classList.toggle('is-dirty', dirty);
+  dom.editorWrap.classList.toggle('is-sanitized', valid && removed > 0);
+  if (dom.editorValid) {
+    if (!valid && state.editor.error) {
+      dom.editorValid.textContent = state.editor.error.line
+        ? `Invalid · ${state.editor.error.line}:${state.editor.error.column || 1}`
+        : 'Invalid SVG';
+    } else {
+      const count = fmt.number(state.stats.elements || 0);
+      const noun = (state.stats.elements || 0) === 1 ? 'element' : 'elements';
+      dom.editorValid.textContent = removed > 0
+        ? `Sanitized · ${count} ${noun}`
+        : `Valid · ${count} ${noun}`;
+    }
+  }
+  if (dom.editorMeta) {
+    const cursor = state.editor.cursor || { line: 1, column: 1 };
+    if (!editing) {
+      dom.editorMeta.textContent = dirty ? 'Read-only · draft not saved' : 'Read-only · Edit to change';
+    } else if (!valid) {
+      dom.editorMeta.textContent = 'Fix error';
+    } else {
+      dom.editorMeta.textContent = removed > 0
+        ? 'Unsaved'
+        : dirty
+          ? 'Edited · unsaved'
+          : `L${cursor.line}:${cursor.column}`;
+    }
+  }
+  if (dom.editorDraftNote) {
+    dom.editorDraftNote.hidden = !editing;
+    const narrow = window.matchMedia('(max-width: 760px)').matches;
+    dom.editorDraftNote.textContent = valid
+      ? narrow
+        ? 'Draft · preview behind this panel · not saved to Sessions'
+        : 'Draft · previews live · not saved to Sessions'
+      : 'Preview paused · showing the last valid SVG · not saved';
+  }
+  if (dom.editorDoneBtn) {
+    const blocked = editing && !valid;
+    dom.editorDoneBtn.disabled = blocked;
+    dom.editorDoneBtn.title = blocked ? 'Fix the XML error to finish' : 'Finish editing (⌘↵)';
+    dom.editorDoneBtn.setAttribute(
+      'aria-describedby',
+      blocked ? 'sourceEditHelp editorErrorText' : 'sourceEditHelp',
+    );
+  }
+  syncEditedMark();
+}
+
+function jumpToEditorError() {
+  const error = state.editor.error;
+  if (state.editor.instance && error && error.line) {
+    state.editor.instance.focusLine(error.line, error.column || 1);
+    return;
+  }
+  state.editor.instance?.focus();
+}
+
+/* ---------------------------------------------------------------- hover */
+
+function hideHoverHighlight() {
+  if (dom.editHoverBox) dom.editHoverBox.hidden = true;
+}
+
+function showHoverHighlight(element) {
+  if (!element || !dom.editHoverBox) return false;
+  if (
+    document.body.classList.contains('inspector-open') &&
+    window.matchMedia('(max-width: 1100px)').matches
+  ) {
+    hideHoverHighlight();
+    return false;
+  }
+  if (element === dom.liveSvg) {
+    hideHoverHighlight();
+    return false;
+  }
+  let rect;
+  try {
+    rect = element.getBoundingClientRect();
+  } catch {
+    return false;
+  }
+  if (!rect || rect.width < 1 || rect.height < 1) {
+    hideHoverHighlight();
+    return false;
+  }
+  const box = dom.editHoverBox;
+  let { left, top, width, height } = rect;
+  let frame = null;
+  try {
+    frame = dom.liveSvg.getBoundingClientRect();
+  } catch {
+    frame = null;
+  }
+  if (frame) {
+    const pad = 5;
+    if (left <= frame.left + 1) {
+      left += pad;
+      width -= pad;
+    }
+    if (top <= frame.top + 1) {
+      top += pad;
+      height -= pad;
+    }
+    if (left + width >= frame.right - 1) width -= pad;
+    if (top + height >= frame.bottom - 1) height -= pad;
+  }
+  box.style.left = `${left}px`;
+  box.style.top = `${top}px`;
+  box.style.width = `${Math.max(width, 2)}px`;
+  box.style.height = `${Math.max(height, 2)}px`;
+  box.hidden = false;
+  return true;
+}
+
+function setEditorHoverLine(line) {
+  if (line === state.editor.hoverLine) return;
+  state.editor.hoverLine = line;
+  state.editor.instance?.setHoverLine(line);
+}
+
+function handleEditorHover(line) {
+  if (line == null || !state.editor.map) {
+    hideHoverHighlight();
+    setEditorHoverLine(null);
+    return;
+  }
+  const element = elementForLine(state.editor.map, line);
+  if (!element) {
+    hideHoverHighlight();
+    return;
+  }
+  const start = lineForElement(state.editor.map, element);
+  setEditorHoverLine(start || line);
+  showHoverHighlight(element);
+}
+
+function handleCanvasHover(event) {
+  if (!state.editor.mounted || !state.editor.map || state.sourceTab !== 'svg') return;
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  let node = target;
+  while (node && node !== dom.liveSvg && !state.editor.map.nodeLines.has(node)) {
+    node = node.parentElement;
+  }
+  if (!node) {
+    hideHoverHighlight();
+    return;
+  }
+  const line = lineForElement(state.editor.map, node);
+  if (line == null) {
+    hideHoverHighlight();
+    return;
+  }
+  setEditorHoverLine(line);
+  showHoverHighlight(node);
+  if (dom.editorHost) {
+    dom.editorHost.dataset.hoverTag = node.localName || '';
+    dom.editorHost.dataset.hoverLine = String(line);
+  }
+  // Bring the line into view only after a short dwell, so moving the pointer
+  // across the canvas does not yank the editor around.
+  if (state.editor.canvasHoverTimer) window.clearTimeout(state.editor.canvasHoverTimer);
+  state.editor.canvasHoverTimer = window.setTimeout(() => {
+    state.editor.canvasHoverTimer = 0;
+    if (state.editor.hoverLine === line) state.editor.instance?.scrollToLine(line);
+  }, 320);
+}
+
+function clearCanvasHover() {
+  if (!state.editor.mounted) return;
+  if (state.editor.canvasHoverTimer) {
+    window.clearTimeout(state.editor.canvasHoverTimer);
+    state.editor.canvasHoverTimer = 0;
+  }
+  setEditorHoverLine(null);
+  hideHoverHighlight();
+  if (dom.editorHost) {
+    delete dom.editorHost.dataset.hoverTag;
+    delete dom.editorHost.dataset.hoverLine;
+  }
+}
+
 
 function codeIsPinned() {
   const el = dom.sourceScroll;
@@ -2692,6 +3627,11 @@ function startTickerAt() {
 }
 
 function resetOutputForRun() {
+  closeEditorForNavigation();
+  destroyEditor();
+  resetEditorIdentity('');
+  syncEditedMark();
+  state.editor.original = '';
   state.pendingOps.length = 0;
   state.frameScheduled = false;
   state.outputResetForRun = true;
@@ -2838,7 +3778,9 @@ function handleJobHttpFailure(res) {
 
 async function startJob({ demo = false } = {}) {
   if (state.running || state.starting) return;
+  if (!(await confirmDiscardDraft())) return;
   stopReplay();
+  closeEditorForNavigation();
   if (state.cancelPending) {
     toast('warn', 'Waiting for the previous trace to finish cancelling. Try again in a moment.');
     return;
@@ -3205,8 +4147,9 @@ function handleDone(event) {
   if (svgText) {
     try {
       const root = parseSvgText(svgText);
+      const stripped = hardenSvgRoot(root);
       swapStageRoot(root);
-      state.finalSvg = svgText;
+      state.finalSvg = stripped ? new XMLSerializer().serializeToString(root) : svgText;
       state.stats.elements = countElements(root);
       state.invalid = event.valid === false;
       state.validated = event.valid !== false;
@@ -3233,6 +4176,7 @@ function handleDone(event) {
   state.stats.elements = artifact.elements;
   state.attempts = attempts;
   state.draftSvg = '';
+  resetEditorIdentity(state.finalSvg);
 
   if (state.libraryId === '' && event.library_id) state.libraryId = String(event.library_id);
 
@@ -4684,7 +5628,10 @@ async function loadLibraryItem(item, button) {
     toast('warn', 'Cancel the current trace before restoring a session.');
     return;
   }
+  if (!(await confirmDiscardDraft())) return;
   stopReplay();
+  closeEditorForNavigation();
+  destroyEditor();
   clearSvgReady();
   if (!item || !item.id) return;
   if (button) button.disabled = true;
@@ -4707,16 +5654,18 @@ async function loadLibraryItem(item, button) {
     if (!res.ok) throw new Error(`The server returned ${res.status}.`);
     const text = await res.text();
     const root = parseSvgText(text);
+    const stripped = hardenSvgRoot(root);
+    const hardenedText = stripped ? new XMLSerializer().serializeToString(root) : text;
     if (state.loadedSourceSeq !== sourceToken) return;
 
     const id = String(item.id);
     const elementCount = countElements(root);
     const restored = sessionStats(item, {
       elements: elementCount,
-      bytes: new TextEncoder().encode(text).length,
+      bytes: new TextEncoder().encode(hardenedText).length,
     });
     const cachedTrace = state.traceCache.get(id);
-    const artifact = artifactTelemetry(text);
+    const artifact = artifactTelemetry(hardenedText);
 
     resetCodePane();
     state.pendingOps.length = 0;
@@ -4740,7 +5689,8 @@ async function loadLibraryItem(item, button) {
     state.jobId = id;
     state.jobShort = state.jobId.slice(0, 8);
     state.libraryId = id;
-    state.finalSvg = text;
+    state.finalSvg = hardenedText;
+    resetEditorIdentity(hardenedText);
     state.draftSvg = '';
     state.params = item.params && typeof item.params === 'object' ? item.params : null;
     state.validated = item.valid !== false;
@@ -4766,7 +5716,7 @@ async function loadLibraryItem(item, button) {
 
     applyRestoredParams(item);
     swapStageRoot(root);
-    setCode(text);
+    setCode(hardenedText);
     setSourceTab('svg');
     restoreTimeline(item.stats, restored.elapsed, restored.attempts);
     setPhase(state.truncated ? 'Partial' : 'Sessions');
@@ -4915,8 +5865,13 @@ async function renameLibraryItem(item) {
   }
 }
 
-function startNewSession() {
+async function startNewSession() {
+  if (!(await confirmDiscardDraft())) return;
   stopReplay();
+  closeEditorForNavigation();
+  destroyEditor();
+  resetEditorIdentity('');
+  syncEditedMark();
   if (state.running || state.starting) {
     toast('warn', 'Cancel the current trace before starting a new session.');
     return;
@@ -4978,6 +5933,21 @@ async function deleteLibraryItem(item) {
   } catch {
     toast('error', 'That session could not be deleted.');
   }
+}
+
+/** Guard the one unrecoverable editor action: leaving with a draft that was
+ * never written to Sessions. */
+async function confirmDiscardDraft() {
+  const current = state.editor.instance ? state.editor.instance.getValue() : null;
+  const pendingDirty =
+    current !== null && state.editor.original !== '' && current !== state.editor.original;
+  if (!state.editor.dirty && !pendingDirty) return true;
+  return askConfirm({
+    kicker: 'Unsaved draft',
+    title: 'Discard your SVG edits?',
+    copy: 'The edited draft is not saved to Sessions. Continuing discards it; export first if you want to keep it.',
+    confirm: 'Discard draft',
+  });
 }
 
 function askConfirm({ kicker, title, copy, confirm }) {
@@ -5340,6 +6310,7 @@ function setInspectorOpen(open, { focus = true, restoreFocus = true } = {}) {
     setLibraryOpen(false, { restoreFocus: false });
   }
   document.body.classList.toggle('inspector-open', next);
+  if (!next && wasOpen) closeEditorForNavigation({ announce: true });
   dom.inspectorToggle.setAttribute('aria-expanded', String(next));
   syncDrawerA11y();
   updateScrim();
@@ -5377,6 +6348,7 @@ function setRailOpen(open, { focus = true, restoreFocus = true } = {}) {
 function closeDrawers() {
   const inspectorWasOpen = document.body.classList.contains('inspector-open');
   const railWasOpen = document.body.classList.contains('rail-open');
+  if (inspectorWasOpen) closeEditorForNavigation({ announce: true });
   document.body.classList.remove('inspector-open', 'rail-open');
   dom.inspectorToggle.setAttribute('aria-expanded', 'false');
   dom.railToggle.setAttribute('aria-expanded', 'false');
@@ -5529,12 +6501,19 @@ function bindEvents() {
     });
   }
 
-  dom.downloadSvgBtn.addEventListener('click', downloadSvg);
-  dom.downloadPngBtn.addEventListener('click', downloadPng);
+  dom.downloadSvgBtn.addEventListener('click', () => {
+    flushEditorDraft();
+    downloadSvg();
+  });
+  dom.downloadPngBtn.addEventListener('click', () => {
+    flushEditorDraft();
+    downloadPng();
+  });
   if (dom.cropMargins) {
     dom.cropMargins.addEventListener('change', persistCropPreference);
   }
   dom.copyBtn.addEventListener('click', () => {
+    flushEditorDraft();
     const sourceText = state.finalSvg || state.draftSvg;
     if (!sourceText) {
       toast('warn', 'Nothing to copy yet. Finish a trace first.');
@@ -5575,10 +6554,52 @@ function bindEvents() {
     setSourceTab(tabs[next] === dom.traceTab ? 'trace' : 'svg', { focus: true });
   });
   dom.copySourceBtn.addEventListener('click', (event) => {
+    flushEditorDraft();
     event.preventDefault();
     event.stopPropagation();
     copyText(state.finalSvg, 'SVG source copied to clipboard.');
   });
+  dom.editSvgBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    enterEditMode();
+  });
+  dom.editorRevertBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    revertEditing();
+  });
+  dom.editorDoneBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    doneEditing();
+  });
+  dom.editorJumpBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    jumpToEditorError();
+  });
+  const editorLayout = window.matchMedia('(max-width: 760px)');
+  const syncEditorLayout = () => {
+    if (!state.editor.mounted) return;
+    updateEditorStatus();
+    if (state.editor.editing) {
+      window.requestAnimationFrame(() => {
+        try {
+          dom.editorStatus?.scrollIntoView({ block: 'nearest' });
+        } catch {
+          /* detached inspector */
+        }
+      });
+    }
+  };
+  if (typeof editorLayout.addEventListener === 'function') {
+    editorLayout.addEventListener('change', syncEditorLayout);
+  }
+  window.addEventListener('resize', syncEditorLayout);
+  dom.paper.addEventListener('mousemove', handleCanvasHover, { passive: true });
+  dom.paper.addEventListener('mouseleave', clearCanvasHover);
+
   if (dom.replayPlayBtn) {
     dom.replayPlayBtn.addEventListener('click', (event) => {
       event.preventDefault();
@@ -5602,6 +6623,28 @@ function bindEvents() {
           dom.sourceScroll.scrollTop = dom.sourceScroll.scrollHeight;
         }
       }, 0);
+    }
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (!state.editor.editing) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      doneEditing();
+      return;
+    }
+    if (!(event.metaKey || event.ctrlKey)) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      doneEditing();
+      return;
+    }
+    if (event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      toast('info', 'Saving isn’t available yet — use Done, then export.');
     }
   });
 
@@ -5699,6 +6742,11 @@ function bindEvents() {
   document.addEventListener('keydown', (event) => {
     if (dom.confirmDialog && dom.confirmDialog.open) return;
     if (state.models.open || (dom.modelsDialog && dom.modelsDialog.open)) return;
+    // The SVG editor owns Escape and Mod-Enter while it is open; Mod-Enter is
+    // "Done" there, not "start another trace". Check the target too: the CM
+    // keymap may have already left edit mode before this listener runs.
+    if (state.editor.editing) return;
+    if (event.target instanceof Element && event.target.closest('.cm-editor')) return;
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
       event.preventDefault();
       if (canTrace()) startJob();

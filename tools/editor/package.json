@@ -1,0 +1,18 @@
+{
+  "name": "vixel-editor-bundle",
+  "private": true,
+  "type": "module",
+  "description": "Builds web/vendor/codemirror.js for Vixel Studio. Runtime does not use npm.",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-xml": "6.1.0",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.3",
+    "@lezer/highlight": "1.2.5",
+    "esbuild": "0.25.12"
+  }
+}

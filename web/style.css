@@ -803,10 +803,6 @@ button {
   line-height: 1.5;
 }
 
-.source-context {
-  color: var(--muted);
-}
-
 .rail-notice {
   margin-top: 10px;
   padding: 10px 11px;
@@ -1984,12 +1980,12 @@ input[type="range"]::-moz-range-thumb {
   align-items: center;
   gap: 4px;
   padding: 1px 7px;
+  font-size: 9px;
   border: 0;
   border-radius: 3px;
   background: transparent;
   color: var(--muted-2);
   font-family: var(--font-mono);
-  font-size: 8px;
   letter-spacing: .08em;
   text-transform: uppercase;
   cursor: pointer;
@@ -2049,14 +2045,285 @@ input[type="range"]::-moz-range-thumb {
   display: none;
 }
 
-/* Replay is owned by the Live Stream tab: play/pause plus a 1x/2x/4x choice.
+/* ---- SVG source editor ---- */
+
+.source-edit {
+  gap: 5px;
+  height: 25px;
+  padding: 0 8px;
+  border-color: rgba(232, 180, 90, .32);
+  color: var(--text);
+  font-size: 9px;
+}
+
+/* Keep the per-tab actions together when the header wraps. */
+.source-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-left: auto;
+}
+
+.edit-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--amber);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.edited-dot {
+  width: 4px;
+  height: 4px;
+  flex: none;
+  margin-left: 2px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+
+.editor-wrap {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-deep);
+  overflow: hidden;
+}
+
+.editor-wrap:focus-within {
+  border-color: var(--live);
+  box-shadow: 0 0 0 1px rgba(126, 224, 184, .55);
+}
+
+.editor-host {
+  height: 236px;
+  overflow: hidden;
+}
+
+.editor-wrap.is-editing .editor-host {
+  height: 190px;
+}
+
+.editor-wrap.is-editing.is-invalid .editor-host {
+  height: 160px;
+}
+
+.editor-wrap.is-editing.is-sanitized .editor-host {
+  height: 170px;
+}
+
+.editor-draft {
+  margin: 0;
+  padding: 5px 9px;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--muted-2);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: .02em;
+}
+
+.editor-host .cm-editor {
+  height: 100%;
+}
+
+.editor-host .cm-scroller {
+  scrollbar-width: thin;
+  scrollbar-color: #2f3742 transparent;
+}
+
+.editor-host .cm-scroller::-webkit-scrollbar {
+  height: 9px;
+  width: 9px;
+}
+
+.editor-host .cm-scroller::-webkit-scrollbar-thumb {
+  border: 2px solid var(--bg-deep);
+  border-radius: 6px;
+  background: #2f3742;
+}
+
+.editor-host .cm-scroller::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.editor-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 0 6px 0 9px;
+  border-top: 1px solid var(--line-soft);
+  color: var(--muted-2);
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
+
+.editor-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-state-dot {
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--live);
+}
+
+.editor-wrap.is-invalid .editor-state-dot {
+  background: var(--accent-hot);
+}
+
+.editor-wrap.is-sanitized .editor-state-dot {
+  background: var(--amber);
+}
+
+.editor-meta {
+  flex: 1;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.editor-wrap.is-dirty .editor-meta {
+  color: var(--amber);
+}
+
+.editor-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 9px;
+  border-bottom: 1px solid rgba(226, 84, 58, .3);
+  background: rgba(226, 84, 58, .06);
+  color: #e8a396;
+  font-size: 9.5px;
+  line-height: 1.45;
+}
+
+.editor-error-mark {
+  flex: none;
+  width: 11px;
+  height: 11px;
+  margin-top: 1px;
+  border: 1px solid rgba(226, 84, 58, .5);
+  border-radius: 50%;
+  color: var(--accent-hot);
+  font: 700 7px/11px var(--font-mono);
+  text-align: center;
+}
+
+.editor-error-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.editor-jump {
+  flex: none;
+  height: 18px;
+  padding: 0 6px;
+  font-size: 8px;
+}
+
+.editor-sanitize {
+  margin: 0;
+  padding: 5px 9px;
+  border-bottom: 1px solid rgba(232, 180, 90, .22);
+  background: rgba(232, 180, 90, .06);
+  color: #c7b18a;
+  font-size: 9px;
+  line-height: 1.4;
+}
+
+.editor-revert,
+.editor-done {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 9px;
+}
+
+.editor-done {
+  border-color: rgba(126, 224, 184, .42);
+  background: rgba(126, 224, 184, .12);
+  color: #bff3df;
+}
+
+.editor-done:disabled {
+  border-color: rgba(126, 224, 184, .16);
+  background: transparent;
+  color: var(--muted-2);
+  opacity: 1;
+}
+
+.preview-held {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 1px solid rgba(232, 180, 90, .38);
+  border-radius: 999px;
+  background: rgba(9, 11, 14, .82);
+  color: var(--amber);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+.edit-hover-box {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  border: 2px solid var(--amber);
+  border-radius: 3px;
+  background: rgba(232, 180, 90, .035);
+  box-shadow:
+    0 0 0 2px rgba(9, 11, 14, .82),
+    0 0 14px rgba(232, 180, 90, .28);
+  transition: opacity 90ms ease;
+}
+
+.edit-hover-box::after {
+  content: "";
+  position: absolute;
+  inset: 2px;
+  border: 1px solid rgba(9, 11, 14, .55);
+  border-radius: 1px;
+}
+
+/* Replay is owned by the Draw tab: play/pause plus a 1x/2x/4x choice.
    The clock is client-side, so changing speed mid-replay costs nothing. */
 .replay-controls {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   flex: none;
-  /* When the header wraps (Live Stream + meta + End leave no room), the
+  /* When the header wraps (Draw + meta + End leave no room), the
      controls get their own row and sit flush right. */
   margin-left: auto;
 }
@@ -2119,7 +2386,7 @@ input[type="range"]::-moz-range-thumb {
   opacity: .5;
 }
 
-/* Copy and downloads describe the cleaned document. While the Live Stream tab
+/* Copy and downloads describe the cleaned document. While the Draw tab
    is open they are hidden, so raw markup is never one click from the clipboard
    or the disk. */
 body.source-live #downloadSvgBtn,
@@ -4026,6 +4293,15 @@ body.is-dragging::after {
     min-width: 30px;
     min-height: 30px;
   }
+
+  .source-edit,
+  .editor-revert,
+  .editor-done,
+  .editor-jump {
+    min-height: 44px;
+    padding: 0 14px;
+  }
+
 
   .toast-close {
     width: 44px;

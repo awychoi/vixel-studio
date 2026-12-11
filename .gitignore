@@ -18,3 +18,6 @@ node_modules/
 # local archive of tests, planning, and review material
 .archive/
 favicon.svg
+# local npm caches for the editor build (runtime uses web/vendor)
+.npm-cache/
+.npm-logs/

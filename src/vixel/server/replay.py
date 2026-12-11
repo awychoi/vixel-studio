@@ -11,7 +11,7 @@ The response is frame-based rather than a server-paced SSE stream:
   reference decode rate),
 * ``n`` is the token index at the end of the frame, so the client derives the
   wall-clock time with ``n / tps / speed`` and can change speed mid-replay,
-* ``c`` is the number of source characters consumed, so the Live Stream pane
+* ``c`` is the number of source characters consumed, so the Draw pane
   can reveal the raw text in step with the drawing,
 * ``ops`` are the structural ops produced by those tokens.
 
@@ -73,7 +73,7 @@ def _frames_for(trace_path: str, mtime_ns: int) -> tuple[list[dict[str, Any]], i
         chars += len(delta)
         if tokens % FRAME_TOKENS:
             continue
-        # Keep every frame: an empty ops list still advances the Live Stream
+        # Keep every frame: an empty ops list still advances the Draw
         # text, and dropping those frames would make the reveal stutter.
         frames.append({"n": tokens, "c": chars, "ops": pending})
         pending = []
