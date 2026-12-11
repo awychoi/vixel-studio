@@ -743,7 +743,7 @@ export function formatSvgSize(viewBox) {
   return width === height ? `${width}²` : `${width} × ${height}`;
 }
 
-export const MODEL_CANVAS_LABEL = '2048² model canvas';
+export const MODEL_CANVAS_LABEL = '2048²';
 
 /**
  * Stage-footer text. The 2048² source/model canvas and the exported SVG size
@@ -767,8 +767,8 @@ export function canvasFooterText({
   if (finalSvg) {
     return [
       `SVG ${size || 'unknown'}`,
-      `${fmt.number(elements)} element${elements === 1 ? '' : 's'}`,
-      invalid ? 'invalid SVG' : truncated ? 'well-formed XML (partial)' : 'valid SVG',
+      `${fmt.number(elements)}`,
+      invalid ? 'invalid' : truncated ? 'partial' : 'valid',
     ].join(' · ');
   }
   if (sourceState === 'loading') return `${MODEL_CANVAS_LABEL} · preparing source…`;

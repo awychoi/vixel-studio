@@ -203,10 +203,18 @@ class Library:
         trace_path = self.trace_path(library_id)
         meta["id"] = library_id
         meta["created"] = _as_created(meta.get("created"), self._fallback_created(d))
+        edit_path = self.edit_path(library_id)
         meta["has_source"] = source_path is not None
         meta["has_trace"] = trace_path is not None
+        meta["has_edit"] = edit_path is not None
+        meta["edited_at"] = (
+            edit_path.stat().st_mtime if edit_path is not None else None
+        )
         meta["url_svg"] = f"/api/library/{library_id}/svg"
         meta["url_source"] = f"/api/library/{library_id}/source"
+        meta["url_edit"] = (
+            f"/api/library/{library_id}/edit" if meta["has_edit"] else None
+        )
         meta["url_trace"] = (
             f"/api/library/{library_id}/trace" if meta["has_trace"] else None
         )
@@ -247,6 +255,50 @@ class Library:
         except ValueError:
             return None
         return self._file(d, "svg.svg")
+
+    def edit_path(self, library_id: str) -> Path | None:
+        """The saved edited copy of the SVG, when the session has one."""
+        try:
+            d = self._dir(library_id)
+        except ValueError:
+            return None
+        return self._file(d, "edit.svg")
+
+    def read_edit(self, library_id: str) -> str | None:
+        path = self.edit_path(library_id)
+        if path is None:
+            return None
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+
+    def save_edit(self, library_id: str, svg: str) -> bool:
+        """Atomically replace the session's edited copy."""
+        try:
+            d = self._dir(library_id)
+        except ValueError:
+            return False
+        if not d.is_dir() or self._file(d, "svg.svg") is None:
+            return False
+        temp = d / f".edit-{uuid.uuid4().hex[:8]}.svg"
+        try:
+            temp.write_text(svg, encoding="utf-8")
+            os.replace(temp, d / "edit.svg")
+        except OSError:
+            temp.unlink(missing_ok=True)
+            return False
+        return True
+
+    def delete_edit(self, library_id: str) -> bool:
+        path = self.edit_path(library_id)
+        if path is None:
+            return False
+        try:
+            path.unlink()
+        except OSError:
+            return False
+        return True
 
     def source_path(self, library_id: str) -> Path | None:
         try:

@@ -4421,3 +4421,474 @@ body.is-dragging::after {
 #newSessionBtn {
   gap: 4px;
 }
+
+[hidden] {
+  display: none !important;
+}
+
+/* ------------------------------------------------------------------ */
+/* 1.3 — three tabs, compare, zoom, selection, collapsible panels      */
+/* ------------------------------------------------------------------ */
+
+.layout-toggles {
+  display: inline-flex;
+  gap: 2px;
+  margin-right: 2px;
+}
+
+.layout-toggles .icon-btn {
+  width: 26px;
+  height: 26px;
+}
+
+.layout-toggles .icon-btn[aria-pressed="true"] {
+  background: var(--panel-2);
+  color: var(--amber);
+}
+
+@media (min-width: 1101px) {
+  body.rail-collapsed .workspace {
+    grid-template-columns: 0 minmax(0, 1fr) var(--inspector-w);
+  }
+  body.rail-collapsed .center {
+    grid-column: 2;
+  }
+  body.rail-collapsed .inspector {
+    grid-column: 3;
+  }
+}
+
+@media (min-width: 761px) and (max-width: 1100px) {
+  body.rail-collapsed .workspace {
+    grid-template-columns: 0 minmax(0, 1fr);
+  }
+}
+
+@media (min-width: 761px) {
+  body.rail-collapsed .rail {
+    display: none;
+  }
+}
+
+@media (min-width: 1101px) {
+  body.inspector-collapsed .workspace {
+    grid-template-columns: var(--rail-w) minmax(0, 1fr) 0;
+  }
+  body.inspector-collapsed .inspector {
+    display: none;
+  }
+  body.inspector-collapsed .rail {
+    grid-column: 1;
+  }
+  body.inspector-collapsed .center {
+    grid-column: 2;
+  }
+  body.rail-collapsed.inspector-collapsed .workspace {
+    grid-template-columns: 0 minmax(0, 1fr) 0;
+  }
+}
+
+@media (max-width: 1100px) {
+  #inspectorCollapseBtn {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .layout-toggles {
+    display: none;
+  }
+}
+
+.source-pane {
+  min-width: 0;
+}
+
+.source-tab {
+  padding: 1px 5px;
+}
+
+/* Canvas tools: compare + zoom, floated just under the stage meta. */
+.stage-tools {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.compare-wrap {
+  position: relative;
+}
+
+.compare-menu {
+  position: absolute;
+  bottom: 30px;
+  right: 0;
+  z-index: 12;
+  display: flex;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, .45);
+}
+
+.compare-source {
+  padding: 4px 7px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted-2);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  cursor: pointer;
+}
+
+.compare-source:hover {
+  color: var(--text);
+}
+
+.compare-source[aria-pressed="true"] {
+  border-color: rgba(232, 180, 90, .35);
+  background: rgba(232, 180, 90, .12);
+  color: var(--amber);
+}
+
+.compare-source:disabled {
+  opacity: .35;
+  cursor: default;
+}
+
+.zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 1px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg-deep);
+}
+
+.zoom-btn {
+  width: 20px;
+  height: 20px;
+  font-size: 12px;
+}
+
+.zoom-value {
+  height: 20px;
+  min-width: 38px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 8.5px;
+}
+
+/* Compare overlay: A left, B right, split by a draggable line. */
+.compare-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  background: var(--paper);
+}
+
+.compare-layer img,
+.compare-layer svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+#compareLayerB {
+  clip-path: inset(0 0 0 var(--split, 50%));
+}
+
+.compare-split {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--split, 50%);
+  z-index: 6;
+  width: 2px;
+  margin-left: -1px;
+  background: rgba(232, 180, 90, .9);
+  box-shadow: 0 0 0 1px rgba(9, 11, 14, .55);
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.compare-split:focus-visible {
+  outline: 2px solid var(--live);
+  outline-offset: 2px;
+}
+
+.compare-grip {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 12px;
+  height: 28px;
+  border: 1px solid rgba(9, 11, 14, .5);
+  border-radius: 6px;
+  background: var(--amber);
+  transform: translate(-50%, -50%);
+}
+
+.compare-tag {
+  position: absolute;
+  bottom: 10px;
+  z-index: 5;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: rgba(9, 11, 14, .7);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  pointer-events: none;
+}
+
+.compare-tag-a {
+  left: 8px;
+}
+
+.compare-tag-b {
+  right: 8px;
+}
+
+/* Zoom: CSS zoom scales layout so the wrap can scroll when magnified. */
+.paper-wrap.is-zoomed {
+  display: block;
+  overflow: auto;
+  padding: 16px;
+}
+
+.paper-wrap.is-zoomed .paper {
+  margin: 0 auto;
+}
+
+.paper-underlay.is-full {
+  opacity: 1;
+}
+
+.paper-underlay.is-full img {
+  object-fit: contain;
+  filter: none;
+}
+
+/* Canvas selection + handles (Edit tab). */
+.edit-selection {
+  position: absolute;
+  z-index: 7;
+  border: 1px dashed var(--amber);
+  pointer-events: none;
+}
+
+.sel-handle {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border: 1px solid rgba(9, 11, 14, .7);
+  border-radius: 2px;
+  background: var(--amber);
+  pointer-events: auto;
+}
+
+.sel-handle[data-handle="nw"] { left: -7px; top: -7px; cursor: nwse-resize; }
+.sel-handle[data-handle="ne"] { right: -7px; top: -7px; cursor: nesw-resize; }
+.sel-handle[data-handle="sw"] { left: -7px; bottom: -7px; cursor: nesw-resize; }
+.sel-handle[data-handle="se"] { right: -7px; bottom: -7px; cursor: nwse-resize; }
+
+.edit-selection.is-dragging,
+.edit-selection.is-dragging .sel-handle {
+  cursor: grabbing;
+}
+
+.sel-handle::after {
+  content: "";
+  position: absolute;
+  inset: -15px;
+}
+
+body.is-editing-source #liveSvg * {
+  cursor: move;
+}
+
+.canvas-source {
+  padding: 1px 4px;
+  border: 1px solid rgba(232, 180, 90, .35);
+  border-radius: 2px;
+  color: var(--amber);
+  font-size: 8px;
+  letter-spacing: .12em;
+}
+
+#compareBtn {
+  border: 1px solid var(--line);
+}
+
+#compareBtn.is-active {
+  border-color: rgba(232, 180, 90, .45);
+  color: var(--amber);
+}
+
+.zoom-btn {
+  width: 24px;
+  height: 24px;
+}
+
+.zoom-value {
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  font-size: 9.5px;
+}
+
+.editor-undo,
+.editor-redo {
+  width: 22px;
+  height: 22px;
+}
+
+.editor-reset {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 9px;
+}
+
+/* Compact the topbar before the actions overflow on a phone. */
+@media (max-width: 560px) {
+  .backend-chip {
+    display: none;
+  }
+  #modelsBtn span {
+    display: none;
+  }
+  .top-actions {
+    gap: 2px;
+  }
+  .btn-top {
+    padding: 0 8px;
+  }
+  .brand-lockup {
+    width: 150px;
+    height: auto;
+  }
+}
+
+.compare-sep {
+  width: 1px;
+  margin: 2px 3px;
+  background: var(--line);
+}
+
+.compare-off {
+  color: var(--muted-2);
+}
+
+.lib-edited {
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  padding: 2px 5px;
+  border: 1px solid rgba(232, 180, 90, .4);
+  border-radius: 3px;
+  background: rgba(13, 15, 18, .86);
+  color: var(--amber);
+  font-family: var(--font-mono);
+  font-size: 7px;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+
+/* Mobile: two footer rows so the Image/Inspector toggles never leave the screen. */
+@media (max-width: 760px) {
+  .stage-foot {
+    height: auto;
+    min-height: var(--footer-h);
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 4px 8px;
+    padding: 6px 12px;
+  }
+  .foot-status {
+    order: 1;
+    flex: 1 1 auto;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .stage-tools {
+    order: 2;
+    flex: 0 0 auto;
+    justify-content: flex-end;
+  }
+  .foot-actions {
+    order: 3;
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 2px;
+  }
+  #downloadSvgBtn,
+  #downloadPngBtn,
+  #copyBtn {
+    width: 30px;
+    padding: 0;
+    font-size: 0;
+    justify-content: center;
+  }
+  .compare-menu {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: 88px;
+    top: auto;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    z-index: 30;
+  }
+}
+
+@media (max-width: 760px) {
+  .foot-status {
+    order: 1;
+    flex: 1 1 0;
+    min-width: 120px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  #canvasMeta {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .stage-tools {
+    order: 2;
+    flex: 0 0 auto;
+    justify-content: flex-end;
+  }
+  .foot-actions {
+    order: 3;
+    flex: 1 1 100%;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    gap: 2px;
+  }
+  #railToggle,
+  #inspectorToggle {
+    padding: 0 6px;
+    font-size: 8px;
+  }
+  #downloadSvgBtn,
+  #downloadPngBtn,
+  #copyBtn {
+    width: 44px;
+  }
+}

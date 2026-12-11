@@ -38,6 +38,8 @@ from ..models import (
     ConversionRequestError,
     ModelRegistry,
 )
+from ..stream.sanitize import sanitize_document
+from ..stream.validate import validate_svg
 from .replay import build_replay
 from .sse import JobStreamingResponse, job_stream, sse_frame
 
@@ -966,6 +968,55 @@ def create_app(
         if path is None:
             return _not_found("library source not found")
         return FileResponse(path, media_type="image/png")
+
+    @app.get("/api/library/{library_id}/edit")
+    async def library_edit(library_id: str, request: Request) -> Any:
+        text = await run_in_threadpool(request.app.state.library.read_edit, library_id)
+        if text is None:
+            return _not_found("library edit not found")
+        return {"ok": True, "svg": text}
+
+    @app.put("/api/library/{library_id}/edit")
+    async def save_library_edit(library_id: str, request: Request) -> Any:
+        try:
+            payload = await request.json()
+        except Exception:
+            return _error_response(400, "invalid_svg", "expected a JSON body with an svg string")
+        svg = payload.get("svg") if isinstance(payload, dict) else None
+        if not isinstance(svg, str) or not svg.strip():
+            return _error_response(400, "invalid_svg", "the svg body must be a non-empty string")
+        if len(svg.encode("utf-8")) > 2_000_000:
+            return _error_response(413, "image_too_large", "the SVG is too large to save")
+        try:
+            clean, warnings = await run_in_threadpool(sanitize_document, svg)
+        except Exception:
+            logger.exception("could not sanitize an edited SVG for %s", library_id)
+            return _error_response(500, "internal", "the SVG could not be sanitized")
+        if not clean.strip():
+            return _error_response(400, "invalid_svg", "nothing safe is left in that SVG")
+        validation = await run_in_threadpool(validate_svg, clean)
+        if not validation.ok:
+            return _error_response(
+                400,
+                "invalid_svg",
+                "the SVG failed validation",
+                detail="; ".join(validation.reasons[:3]),
+            )
+        saved = await run_in_threadpool(
+            request.app.state.library.save_edit, library_id, clean
+        )
+        if not saved:
+            return _not_found("library item not found")
+        return {"ok": True, "svg": clean, "warnings": list(warnings), "valid": True}
+
+    @app.delete("/api/library/{library_id}/edit")
+    async def delete_library_edit(library_id: str, request: Request) -> Any:
+        removed = await run_in_threadpool(
+            request.app.state.library.delete_edit, library_id
+        )
+        if not removed:
+            return _not_found("library edit not found")
+        return {"ok": True}
 
     @app.get("/api/library/{library_id}/trace")
     async def library_trace(library_id: str, request: Request) -> Any:

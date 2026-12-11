@@ -46,9 +46,11 @@ Drop, paste, or choose an image: PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC/HEIF, or 
 
 Source image, the repaired SVG, the raw token trace, and the run stats are stored per session, retrievable anytime.
 
-The inspector has two source views. **Draw** is the raw token feed, marked with a pulsing dot while tokens arrive; its play control replays a saved session on the canvas at 1×, 2× or 4× without invoking the model. **SVG** is the cleaned, validated document after repair, and it is the only view with Copy and Download, so raw markup is never exported by accident.
+The inspector has three source views. **Draw** is the raw token feed, marked with a pulsing dot while tokens arrive; its play control replays a saved session on the canvas at 1×, 2× or 4× without invoking the model. **SVG** is the cleaned, validated document saved in the session. **Edit** is an editable copy of that document, saved into the session as `edit.svg`; the canvas follows the active tab, so switching tabs shows the raw, saved, and edited versions of the same drawing.
 
-**SVG** opens in a local code editor (CodeMirror, XML highlighting, line numbers). Press **Edit** to change the document in place: the canvas previews each valid, sanitized change after a 250 ms debounce, hovering a line outlines the element it draws, and hovering the canvas highlights its source line. An invalid draft never paints — the canvas keeps the last valid document and says so. Edits apply to Copy and to the SVG/PNG downloads but are not written back to the saved session.
+**SVG** and **Edit** open in a local code editor (CodeMirror, XML highlighting, line numbers). **Edit** previews each valid, sanitized change after a 250 ms debounce, then writes the edit into the session; **Undo**, **Redo**, and **Reset** (remove the saved edit) sit in the editor bar. Hovering a line outlines the element it draws, and hovering the canvas highlights its source line. An invalid draft never paints — the canvas keeps the last valid document and says so. Copy and Download export the active tab's document.
+
+**Compare** pairs any two of **Image**, **Draw**, **SVG**, and **Edit** with a draggable split. The footer zooms the canvas from 25% to 400% (⌘/Ctrl-scroll also works). In **Edit**, click an element and drag to move it, or drag a corner handle to resize it; the transform is written back to the code and can be undone. Both sidebars collapse from the icons in the topbar, and the layout is remembered.
 
 ## Troubleshooting
 

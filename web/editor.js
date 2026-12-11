@@ -24,8 +24,12 @@ import {
   indentOnInput,
   keymap,
   lineNumbers,
+  redo,
+  redoDepth,
   syntaxHighlighting,
   tags,
+  undo,
+  undoDepth,
   xml,
 } from './vendor/codemirror.js';
 
@@ -191,6 +195,7 @@ export function createSvgEditor({
   onChange,
   onHoverLine,
   onCursor,
+  onHistory,
   onSubmit,
   onTooLarge,
   onTooDeep,
@@ -315,6 +320,12 @@ export function createSvgEditor({
             onChange(update.state.doc.toString());
           }
           if (update.docChanged || update.selectionSet) reportCursor(update.state);
+          if (update.docChanged && typeof onHistory === 'function') {
+            onHistory({
+              canUndo: undoDepth(update.state) > 0,
+              canRedo: redoDepth(update.state) > 0,
+            });
+          }
         }),
       ],
     }),
@@ -370,6 +381,27 @@ export function createSvgEditor({
 
   return {
     getValue: () => view.state.doc.toString(),
+    replaceRange(from, to, text) {
+      const length = view.state.doc.length;
+      const start = Math.max(0, Math.min(Number(from) || 0, length));
+      const end = Math.max(start, Math.min(Number(to) || 0, length));
+      view.dispatch({
+        changes: { from: start, to: end, insert: String(text ?? '') },
+        scrollIntoView: true,
+      });
+    },
+    undo() {
+      undo(view);
+    },
+    redo() {
+      redo(view);
+    },
+    canUndo() {
+      return undoDepth(view.state) > 0;
+    },
+    canRedo() {
+      return redoDepth(view.state) > 0;
+    },
     setDoc(text) {
       const next = String(text ?? '');
       if (next === view.state.doc.toString()) return;

@@ -99,7 +99,7 @@ export function scanTags(source) {
         continue;
       }
       const end = skipTo('>', i);
-      tags.push({ kind: 'close', name: match[1], line });
+      tags.push({ kind: 'close', name: match[1], line, startOffset: i, endOffset: end });
       line += countNewlines(text, i, end);
       i = end;
       continue;
@@ -130,7 +130,13 @@ export function scanTags(source) {
           break;
         }
       }
-      tags.push({ kind: selfClosing ? 'self' : 'open', name: match[1], line });
+      tags.push({
+        kind: selfClosing ? 'self' : 'open',
+        name: match[1],
+        line,
+        startOffset: i,
+        endOffset: j,
+      });
       line += countNewlines(text, i, j);
       i = j;
       continue;
@@ -183,7 +189,14 @@ export function buildSvgMap(root, source) {
     const el = parsedNodes[index];
     index += 1;
     if (!el) return null;
-    const record = { el, name: tag.name, start: tag.line, end: tag.line };
+    const record = {
+      el,
+      name: tag.name,
+      start: tag.line,
+      end: tag.line,
+      startOffset: tag.startOffset,
+      endOffset: tag.endOffset,
+    };
     ranges.push(record);
     if (!lineNodes.has(tag.line)) lineNodes.set(tag.line, el);
     nodeLines.set(el, record);

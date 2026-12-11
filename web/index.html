@@ -28,6 +28,14 @@
   </div>
 
   <div class="top-actions">
+    <div class="layout-toggles">
+      <button type="button" class="icon-btn" id="railCollapseBtn" aria-label="Hide setup" title="Hide setup" aria-pressed="false">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2.4" y="3" width="11.2" height="10" rx="1.3"></rect><path d="M6 3v10" stroke-linecap="round"></path></svg>
+      </button>
+      <button type="button" class="icon-btn" id="inspectorCollapseBtn" aria-label="Hide inspector" title="Hide inspector" aria-pressed="false">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2.4" y="3" width="11.2" height="10" rx="1.3"></rect><path d="M10 3v10" stroke-linecap="round"></path></svg>
+      </button>
+    </div>
     <span class="backend-chip" id="backendChip" title="Inference backend">
       <span class="backend-dot" aria-hidden="true"></span>
       <span id="backendLabel">Checking</span>
@@ -114,7 +122,7 @@
             <output class="control-value" id="tempOut" for="tempRange">0.20</output>
           </div>
           <input type="range" id="tempRange" min="0" max="1" step="0.05" value="0.2" aria-describedby="tempHint">
-          <p class="hint" id="tempHint">0–0.3 charts &amp; diagrams · 0.5–0.8 photos; photos can loop below 0.35</p>
+          <p class="hint" id="tempHint" hidden></p>
         </div>
 
         <div class="control">
@@ -138,7 +146,6 @@
             <svg viewBox="0 0 12 8" width="10" height="7" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
           </div>
           <input type="number" id="customTokens" class="text-input token-input" inputmode="numeric" min="256" max="30000" step="1" placeholder="256–30000" aria-label="Custom max tokens (256 to 30000)" aria-describedby="maxTokensHint" hidden>
-          <p class="hint" id="maxTokensHint">Cap on generated tokens; shorter outputs may still be valid.</p>
         </div>
 
         <p class="hint generation-note" id="generationNote" hidden></p>
@@ -157,7 +164,6 @@
             <span class="optional">optional</span>
           </div>
           <input type="text" id="sessionName" class="text-input session-name-input" maxlength="120" placeholder="auto — name this session" autocomplete="off">
-          <p class="hint">Shown in Sessions. Leave blank to auto-name.</p>
         </div>
       </section>
     </div>
@@ -231,7 +237,6 @@
             </svg>
             <h2 class="empty-title">Drop an image. Watch it become vector.</h2>
             <p class="empty-copy">Runs locally on your Mac. Nothing leaves this machine.</p>
-            <p class="empty-spec">2048² model canvas → 1024² SVG export</p>
             <button type="button" class="empty-choose" id="emptyChooseBtn">
               <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
@@ -255,6 +260,21 @@
           <div class="preview-held" id="previewHeld" hidden>
             <span aria-hidden="true">⚠</span> Preview held · last valid
           </div>
+
+          <div class="compare-layer" id="compareLayerA" hidden aria-hidden="true"></div>
+          <div class="compare-layer" id="compareLayerB" hidden aria-hidden="true"></div>
+          <div class="compare-tag compare-tag-a" id="compareTagA" hidden aria-hidden="true"></div>
+          <div class="compare-tag compare-tag-b" id="compareTagB" hidden aria-hidden="true"></div>
+          <div class="compare-split" id="compareSplit" hidden role="slider" aria-label="Comparison split" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
+            <span class="compare-grip" aria-hidden="true"></span>
+          </div>
+
+          <div class="edit-selection" id="editSelection" hidden aria-hidden="true">
+            <span class="sel-handle" data-handle="nw"></span>
+            <span class="sel-handle" data-handle="ne"></span>
+            <span class="sel-handle" data-handle="sw"></span>
+            <span class="sel-handle" data-handle="se"></span>
+          </div>
         </div>
       </div>
 
@@ -263,11 +283,30 @@
 
     <footer class="stage-foot">
       <div class="foot-status">
+        <span class="canvas-source" id="canvasSource" hidden></span>
         <span class="foot-dot" id="canvasDot" aria-hidden="true"></span>
         <span id="canvasMeta" aria-describedby="validityHelp">2048² model canvas · awaiting input</span>
         <span class="foot-badge" id="truncationBadge" hidden>TRUNCATED</span>
         <span class="sr-only" id="validityHelp">“Valid SVG” means the file is well-formed XML, not that it faithfully matches the source image.</span>
       </div>
+        <div class="stage-tools">
+          <div class="compare-wrap">
+            <button type="button" class="btn btn-tool" id="compareBtn" aria-expanded="false" title="Compare two sources">Compare</button>
+            <div class="compare-menu" id="compareMenu" hidden role="group" aria-label="Compare sources">
+              <button type="button" class="compare-source" data-source="image" aria-pressed="false">Image</button>
+              <button type="button" class="compare-source" data-source="draw" aria-pressed="false">Draw</button>
+              <button type="button" class="compare-source" data-source="svg" aria-pressed="false">SVG</button>
+              <button type="button" class="compare-source" data-source="edit" aria-pressed="false">Edit</button>
+              <span class="compare-sep" aria-hidden="true"></span>
+              <button type="button" class="compare-source compare-off" data-source="none">Off</button>
+            </div>
+          </div>
+          <div class="zoom-controls" role="group" aria-label="Canvas zoom">
+            <button type="button" class="icon-btn zoom-btn" id="zoomOutBtn" aria-label="Zoom out" title="Zoom out">−</button>
+            <button type="button" class="btn btn-tool zoom-value" id="zoomFitBtn" aria-label="Fit canvas" title="Fit canvas">100%</button>
+            <button type="button" class="icon-btn zoom-btn" id="zoomInBtn" aria-label="Zoom in" title="Zoom in">+</button>
+          </div>
+        </div>
       <div class="foot-actions">
         <button type="button" class="btn btn-cancel stage-cancel" id="stageCancelBtn" aria-label="Cancel trace" hidden>
           <span class="cancel-square" aria-hidden="true"></span>
@@ -303,7 +342,6 @@
     <div class="inspector-head">
       <div class="inspector-title">
         <span class="eyebrow">Inspector</span>
-        <span class="inspector-sub">trace telemetry</span>
       </div>
       <button type="button" class="icon-btn inspector-close" id="closeInspector" aria-label="Close inspector">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
@@ -311,6 +349,77 @@
     </div>
 
     <div class="inspector-scroll">
+      <section class="inspector-section source-section">
+        <details class="source-details" id="sourceDetails" open>
+          <summary class="source-summary" aria-label="Code and drawing">
+            <span class="summary-chevron" aria-hidden="true">
+              <svg viewBox="0 0 12 8" width="9" height="6" fill="none" stroke="currentColor" stroke-width="1.3"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+            </span>
+            <div class="source-tabs" id="sourceTabs" role="tablist" aria-label="Code view">
+              <button type="button" class="source-tab" id="traceTab" role="tab" title="Draw — raw model output" aria-selected="false" aria-controls="sourcePane" tabindex="-1" hidden>
+                <span>Draw</span>
+                <span class="live-dot" id="liveDot" aria-hidden="true" hidden></span>
+              </button>
+              <button type="button" class="source-tab is-active" id="svgTab" role="tab" title="SVG — the saved document" aria-selected="true" aria-controls="sourcePane" tabindex="0">
+                <span>SVG</span>
+                <span class="svg-ready" id="svgReady" aria-hidden="true" hidden>
+                  <svg viewBox="0 0 12 12" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m2.2 6.3 2.4 2.4 5-5.4" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+                </span>
+              </button>
+              <button type="button" class="source-tab" id="editTab" role="tab" title="Edit — changes save to the session" aria-selected="false" aria-controls="sourcePane" tabindex="-1">
+                <span>Edit</span>
+                <span class="edited-dot" id="editedDot" aria-hidden="true" hidden></span>
+                <span class="sr-only" id="editedSr" hidden>Edited copy saved to this session.</span>
+              </button>
+            </div>
+            <span class="trace-attempt" id="traceAttempt" hidden></span>
+            <span class="summary-meta" id="sourceMeta">0 chars</span>
+            <span class="summary-spacer"></span>
+            <div class="replay-controls" id="replayControls" hidden>
+              <button type="button" class="icon-btn replay-play" id="replayPlayBtn" aria-label="Replay drawing" title="Replay drawing" disabled>
+                <svg class="icon-play" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M5.5 3.4v9.2L12.6 8 5.5 3.4Z"></path></svg>
+                <svg class="icon-stop" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="4.4" y="4.4" width="7.2" height="7.2" rx="1"></rect></svg>
+              </button>
+              <div class="replay-speeds" id="replaySpeeds" role="group" aria-label="Replay speed">
+                <button type="button" class="replay-speed" data-speed="1" aria-pressed="true" title="Replay at 1×">1×</button>
+                <button type="button" class="replay-speed" data-speed="2" aria-pressed="false" title="Replay at 2×">2×</button>
+                <button type="button" class="replay-speed" data-speed="4" aria-pressed="false" title="Replay at 4×">4×</button>
+              </div>
+            </div>
+            <div class="source-actions" id="sourceActions">
+              <button type="button" class="icon-btn copy-source" id="copySourceBtn" aria-label="Copy code" title="Copy code" disabled>
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"></rect><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke-linecap="round"></path></svg>
+              </button>
+            </div>
+          </summary>
+          <div class="source-pane" id="sourcePane" role="tabpanel" aria-labelledby="svgTab">
+            <pre class="source-pre" id="sourceScroll" tabindex="0" aria-label="Raw model stream"><code id="codePane"></code></pre>
+            <div class="editor-wrap" id="editorWrap" hidden>
+              <p class="editor-sanitize" id="editorSanitize" hidden></p>
+              <div class="editor-error" id="editorError" role="group" hidden>
+                <span class="editor-error-mark" aria-hidden="true">!</span>
+                <span class="editor-error-text" id="editorErrorText"></span>
+                <button type="button" class="btn btn-tool editor-jump" id="editorJumpBtn">Jump</button>
+              </div>
+              <div class="editor-host" id="editorHost"></div>
+              <div class="editor-status" id="editorStatus">
+                <span class="editor-state"><span class="editor-state-dot" id="editorStateDot" aria-hidden="true"></span><span id="editorValid">Valid</span></span>
+                <span class="editor-meta" id="editorMeta"></span>
+                <span class="editor-actions">
+                  <button type="button" class="icon-btn editor-undo" id="editorUndoBtn" aria-label="Undo" title="Undo" disabled>
+                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M6 4 3 7l3 3M3.5 7H10a3.5 3.5 0 0 1 0 7H8" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+                  </button>
+                  <button type="button" class="icon-btn editor-redo" id="editorRedoBtn" aria-label="Redo" title="Redo" disabled>
+                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m10 4 3 3-3 3M12.5 7H6a3.5 3.5 0 0 0 0 7h2" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+                  </button>
+                  <button type="button" class="btn btn-tool editor-reset" id="editorResetBtn" title="Reset to the SVG tab" hidden>Reset</button>
+                </span>
+              </div>
+            </div>
+          </div>
+          <p class="sr-only" id="sourceEditHelp">SVG source. Edits save to this session.</p>
+        </details>
+      </section>
       <section class="inspector-section">
         <div class="section-row">
           <h2 class="inspect-heading">Trace</h2>
@@ -379,76 +488,6 @@
         <ul class="warning-list" id="warningList"></ul>
       </section>
 
-      <section class="inspector-section source-section">
-        <details class="source-details" id="sourceDetails" open>
-          <summary class="source-summary" aria-label="Code and drawing">
-            <span class="summary-chevron" aria-hidden="true">
-              <svg viewBox="0 0 12 8" width="9" height="6" fill="none" stroke="currentColor" stroke-width="1.3"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
-            </span>
-            <div class="source-tabs" id="sourceTabs" role="tablist" aria-label="Code view">
-              <button type="button" class="source-tab" id="traceTab" role="tab" title="Draw — raw model output as it streams" aria-selected="false" aria-controls="sourceScroll" tabindex="-1" hidden>
-                <span>Draw</span>
-                <span class="live-dot" id="liveDot" aria-hidden="true" hidden></span>
-              </button>
-              <button type="button" class="source-tab is-active" id="svgTab" role="tab" title="SVG — the cleaned, editable document" aria-selected="true" aria-controls="sourceScroll" tabindex="0">
-                <span>SVG</span>
-                <span class="edited-dot" id="editedDot" aria-hidden="true" hidden title="Edited draft — not saved to Sessions."></span>
-                <span class="sr-only" id="editedSr" hidden>Edited draft, not saved to Sessions.</span>
-                <span class="svg-ready" id="svgReady" aria-hidden="true" hidden>
-                  <svg viewBox="0 0 12 12" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m2.2 6.3 2.4 2.4 5-5.4" stroke-linecap="round" stroke-linejoin="round"></path></svg>
-                </span>
-              </button>
-            </div>
-            <span class="edit-chip" id="editChip" hidden><span aria-hidden="true">✎</span> Editing</span>
-            <span class="trace-attempt" id="traceAttempt" hidden></span>
-            <span class="summary-meta" id="sourceMeta">0 chars</span>
-            <button type="button" class="btn btn-tool source-jump" id="traceJumpBtn" aria-label="Jump to the end of the live stream" hidden title="Jump to the end of the live stream">End</button>
-            <span class="summary-spacer"></span>
-            <div class="replay-controls" id="replayControls" hidden>
-              <button type="button" class="icon-btn replay-play" id="replayPlayBtn" aria-label="Replay drawing" title="Replay drawing" disabled>
-                <svg class="icon-play" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M5.5 3.4v9.2L12.6 8 5.5 3.4Z"></path></svg>
-                <svg class="icon-stop" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="4.4" y="4.4" width="7.2" height="7.2" rx="1"></rect></svg>
-              </button>
-              <div class="replay-speeds" id="replaySpeeds" role="group" aria-label="Replay speed">
-                <button type="button" class="replay-speed" data-speed="1" aria-pressed="true" title="Replay at 1×">1×</button>
-                <button type="button" class="replay-speed" data-speed="2" aria-pressed="false" title="Replay at 2×">2×</button>
-                <button type="button" class="replay-speed" data-speed="4" aria-pressed="false" title="Replay at 4×">4×</button>
-              </div>
-            </div>
-            <div class="source-actions" id="sourceActions">
-              <button type="button" class="btn btn-tool source-edit" id="editSvgBtn" aria-label="Edit SVG source" title="Edit the SVG — a draft that previews live and is not saved to Sessions" hidden>
-                <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M3 11.5 11.4 3l1.6 1.6L4.5 13 3 13.4z" stroke-linecap="round" stroke-linejoin="round"></path><path d="m9.8 4.6 1.6 1.6" stroke-linecap="round"></path></svg>
-                Edit
-              </button>
-              <button type="button" class="icon-btn copy-source" id="copySourceBtn" aria-label="Copy SVG source" disabled>
-                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"></rect><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke-linecap="round"></path></svg>
-              </button>
-            </div>
-          </summary>
-          <pre class="source-pre" id="sourceScroll" role="tabpanel" aria-labelledby="svgTab" tabindex="0" aria-label="Final SVG document"><code id="codePane"></code></pre>
-          <div class="editor-wrap" id="editorWrap" hidden>
-            <p class="editor-draft" id="editorDraftNote" hidden>Draft · preview updates live · not saved to Sessions</p>
-            <p class="editor-sanitize" id="editorSanitize" hidden></p>
-            <div class="editor-error" id="editorError" role="group" hidden>
-              <span class="editor-error-mark" aria-hidden="true">!</span>
-              <span class="editor-error-text" id="editorErrorText"></span>
-              <button type="button" class="btn btn-tool editor-jump" id="editorJumpBtn">Jump</button>
-            </div>
-            <div class="editor-host" id="editorHost"></div>
-            <div class="editor-status" id="editorStatus">
-              <span class="editor-state"><span class="editor-state-dot" id="editorStateDot" aria-hidden="true"></span><span id="editorValid">Valid</span></span>
-              <span class="editor-meta" id="editorMeta"></span>
-              <span class="editor-actions">
-                <button type="button" class="btn btn-tool editor-revert" id="editorRevertBtn" title="Discard all edits and restore the loaded SVG" hidden>Revert</button>
-                <button type="button" class="btn btn-tool editor-done" id="editorDoneBtn" aria-keyshortcuts="Meta+Enter" aria-describedby="sourceEditHelp" hidden>Done</button>
-              </span>
-            </div>
-          </div>
-          <p class="sr-only" id="sourceEditHelp">SVG source. Read-only until you press Edit. Drafts preview valid, sanitized changes after a short pause; invalid XML keeps the last valid preview. In edit mode, Command-Enter or Escape finishes, and Revert restores the loaded document. Edits are not saved to Sessions; export to keep them.</p>
-        </details>
-      </section>
-
-      <p class="inspector-foot">Replay engine · strict DOM ops · local</p>
     </div>
   </aside>
 </main>

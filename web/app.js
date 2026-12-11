@@ -76,13 +76,11 @@ const CANCEL_SETTLE_MS = 250;
 const CANCEL_SETTLE_TIMEOUT_MS = 12000;
 const TOKEN_STORAGE_KEY = 'vixel.maxTokens';
 const CROP_STORAGE_KEY = 'vixel.crop';
-const TEMP_HINT_NORMAL =
-  '0–0.3 charts & diagrams · 0.5–0.8 photos; photos can loop below 0.35';
-const TEMP_HINT_WARN =
-  'Photos can loop at this temperature — 0.5–0.8 is safer; charts prefer 0–0.3.';
+const TEMP_HINT_NORMAL = '';
+const TEMP_HINT_WARN = 'Low temperature may loop.';
 const DEMO_UPLOAD_REASON =
   'The demo engine cannot trace uploads; use the Demo button or start a local checkpoint.';
-const GENERATION_NOTE = 'Restored from this session — used for the next trace.';
+const GENERATION_NOTE = 'From this session.';
 const PHASE_ORDER = ['encoding', 'prefill', 'streaming', 'validating'];
 const PHASE_LABELS = {
   encoding: 'Encoding',
@@ -229,8 +227,22 @@ const dom = {
   svgTab: byId('svgTab'),
   traceTab: byId('traceTab'),
   copySourceBtn: byId('copySourceBtn'),
-  editSvgBtn: byId('editSvgBtn'),
-  editChip: byId('editChip'),
+  canvasSource: byId('canvasSource'),
+  railCollapseBtn: byId('railCollapseBtn'),
+  inspectorCollapseBtn: byId('inspectorCollapseBtn'),
+  paperWrap: document.querySelector('.paper-wrap'),
+  compareBtn: byId('compareBtn'),
+  compareMenu: byId('compareMenu'),
+  compareLayerA: byId('compareLayerA'),
+  compareLayerB: byId('compareLayerB'),
+  compareSplit: byId('compareSplit'),
+  compareTagA: byId('compareTagA'),
+  compareTagB: byId('compareTagB'),
+  zoomOutBtn: byId('zoomOutBtn'),
+  zoomInBtn: byId('zoomInBtn'),
+  zoomFitBtn: byId('zoomFitBtn'),
+  editTab: byId('editTab'),
+  sourcePane: byId('sourcePane'),
   editedDot: byId('editedDot'),
   editedSr: byId('editedSr'),
   editorWrap: byId('editorWrap'),
@@ -243,11 +255,12 @@ const dom = {
   editorErrorText: byId('editorErrorText'),
   editorJumpBtn: byId('editorJumpBtn'),
   editorSanitize: byId('editorSanitize'),
-  editorDraftNote: byId('editorDraftNote'),
-  editorRevertBtn: byId('editorRevertBtn'),
-  editorDoneBtn: byId('editorDoneBtn'),
+  editorUndoBtn: byId('editorUndoBtn'),
+  editorRedoBtn: byId('editorRedoBtn'),
+  editorResetBtn: byId('editorResetBtn'),
   previewHeld: byId('previewHeld'),
   editHoverBox: byId('editHoverBox'),
+  editSelection: byId('editSelection'),
 
   library: byId('library'),
   librarySub: byId('librarySub'),
@@ -308,6 +321,9 @@ const state = {
   demoSourcePromise: null,
   underlayUrl: '',
   underlayWanted: false,
+  underlayFull: false,
+  zoom: 1,
+  compare: { a: '', b: '', split: 50, open: false },
   underlayFadeTimer: null,
   modelReady: false,
   running: false,
@@ -379,23 +395,31 @@ const state = {
   // In-place SVG editing. `original` is the document as produced/loaded; the
   // dirty state compares the draft against it, so Revert can undo every edit
   // made since the trace or session was opened.
+  savedSvg: '',
+  editSvg: '',
   editor: {
     instance: null,
     mounted: false,
-    editing: false,
-    original: '',
-    dirty: false,
+    tab: null,
     valid: true,
     error: null,
     removed: 0,
-    pendingTimer: 0,
+    pendingApply: 0,
+    pendingSaveText: null,
+    saveTimer: 0,
+    saveState: 'idle',
+    saveSeq: 0,
+    lastSaved: '',
     map: null,
     hoverLine: null,
     canvasHoverTimer: 0,
     caretTimer: 0,
     held: false,
     lastErrorAnnounced: '',
+    sanitized: 0,
+    sanitizedMessage: '',
     cursor: { line: 1, column: 1 },
+    selection: null,
   },
   libraryId: '',
   libraryCount: 0,
@@ -1054,7 +1078,11 @@ function updateControls() {
         : 'Trace image';
 
   const editorHeld = state.editor.mounted && !state.editor.valid;
-  const hasExport = (hasSvg || Boolean(state.draftSvg)) && !replaying && !editorHeld;
+  const hasExport =
+    (hasSvg || Boolean(state.draftSvg)) &&
+    state.sourceTab !== 'trace' &&
+    !replaying &&
+    !editorHeld;
   dom.downloadSvgBtn.disabled = !hasExport;
   dom.downloadPngBtn.disabled = !hasExport;
   dom.copyBtn.disabled = !hasExport;
@@ -1163,13 +1191,13 @@ function setTemperatureFill() {
     const low = Number.isFinite(value) && value < 0.2;
     dom.tempHint.classList.toggle('hint-warn', low);
     dom.tempHint.textContent = low ? TEMP_HINT_WARN : TEMP_HINT_NORMAL;
+    dom.tempHint.hidden = !low;
   }
 }
 
 function showGenerationNote() {
   if (!dom.generationNote) return;
-  dom.generationNote.textContent = GENERATION_NOTE;
-  dom.generationNote.hidden = false;
+  dom.generationNote.hidden = true;
 }
 
 function clearGenerationNote() {
@@ -1514,7 +1542,7 @@ async function requestPreview(file, token) {
     if (state.image && state.underlayUrl === state.image.url) {
       // The browser may not decode HEIC/AVIF; use the server thumbnail behind
       // the live SVG instead of the broken object URL.
-      showUnderlay(preview.preview);
+      showUnderlay(preview.preview, { full: state.underlayFull });
     }
     updateFileUI();
     updateCanvasMeta();
@@ -1575,9 +1603,12 @@ function setUnderlayImage(url) {
   dom.underlayImg.src = url;
 }
 
-function showUnderlay(url = state.underlayUrl) {
+function showUnderlay(url = state.underlayUrl, { full = false } = {}) {
   if (!url) return;
   state.underlayWanted = true;
+  state.underlayFull = Boolean(full);
+  dom.paperUnderlay.classList.toggle('is-full', state.underlayFull);
+  if (full && dom.emptyState) dom.emptyState.hidden = true;
   if (state.underlayFadeTimer !== null) {
     window.clearTimeout(state.underlayFadeTimer);
     state.underlayFadeTimer = null;
@@ -1590,7 +1621,8 @@ function showUnderlay(url = state.underlayUrl) {
 
 function fadeOutUnderlay() {
   state.underlayWanted = false;
-  dom.paperUnderlay.classList.remove('is-visible');
+  state.underlayFull = false;
+  dom.paperUnderlay.classList.remove('is-visible', 'is-full');
   if (state.underlayFadeTimer !== null) window.clearTimeout(state.underlayFadeTimer);
   state.underlayFadeTimer = window.setTimeout(() => {
     state.underlayFadeTimer = null;
@@ -1603,6 +1635,8 @@ function fadeOutUnderlay() {
 
 function clearUnderlay() {
   state.underlayWanted = false;
+  state.underlayFull = false;
+  dom.paperUnderlay.classList.remove('is-full');
   if (state.underlayFadeTimer !== null) {
     window.clearTimeout(state.underlayFadeTimer);
     state.underlayFadeTimer = null;
@@ -1737,14 +1771,14 @@ function updateFileUI() {
       'aria-label',
       'Source image from the loaded trace. Click to choose a different image; tracing saves a new session.',
     );
-    dom.fileName.textContent = loadedSource.name || 'trace input';
+    dom.fileName.textContent = loadedSource.name || 'source';
     const dims =
       loadedSource.width > 0 && loadedSource.height > 0
         ? `${fmt.number(loadedSource.width)} × ${fmt.number(loadedSource.height)}`
         : 'image';
     dom.fileMeta.textContent = dims;
     dom.fileMeta.title = dims;
-    dzReplace.textContent = 'loaded trace input';
+    dzReplace.textContent = 'loaded';
     return;
   }
 
@@ -1858,7 +1892,7 @@ function selectFile(file) {
   clearOutput();
   beginPreview(file);
   updateFileUI();
-  showUnderlay(url);
+  showUnderlay(url, { full: true });
   updateCanvasMeta();
   renderStatus();
   updateControls();
@@ -2015,38 +2049,54 @@ function setProgress(ratio) {
   dom.progressBar.style.width = `${clamped * 100}%`;
 }
 
-function currentSourceText() {
-  return state.sourceTab === 'trace' ? state.rawTrace : state.finalSvg;
-}
-
 function sourceTraceAvailable() {
   return Boolean(state.rawTrace || state.traceReady || state.traceLoading || state.running);
 }
 
+function sourceTabAvailable(tab) {
+  if (tab === 'trace') return sourceTraceAvailable();
+  if (tab === 'svg') return Boolean(state.savedSvg);
+  if (tab === 'edit') return Boolean(state.savedSvg) && !state.running && !state.starting;
+  return false;
+}
+
+function currentSourceText() {
+  if (state.sourceTab === 'trace') return state.rawTrace;
+  if (state.sourceTab === 'edit' && state.editor.instance) {
+    return state.editor.instance.getValue();
+  }
+  return activeSourceDoc();
+}
+
 function syncSourceTabs() {
-  const available = sourceTraceAvailable();
-  if (!available && state.sourceTab === 'trace') state.sourceTab = 'svg';
-  const traceSelected = state.sourceTab === 'trace';
-  dom.traceTab.hidden = !available;
-  dom.traceTab.classList.toggle('is-active', traceSelected);
-  dom.traceTab.setAttribute('aria-selected', String(traceSelected));
-  dom.traceTab.tabIndex = traceSelected ? 0 : -1;
-  dom.svgTab.classList.toggle('is-active', !traceSelected);
-  dom.svgTab.setAttribute('aria-selected', String(!traceSelected));
-  dom.svgTab.tabIndex = traceSelected ? -1 : 0;
-  dom.sourceScroll.setAttribute('aria-labelledby', traceSelected ? 'traceTab' : 'svgTab');
-  dom.sourceScroll.setAttribute(
-    'aria-label',
-    traceSelected ? 'Live drawing stream' : 'Final SVG document',
-  );
-  dom.sourceScroll.classList.toggle('is-trace', traceSelected);
-  if (dom.traceJumpBtn) dom.traceJumpBtn.hidden = !traceSelected;
-  // Copy belongs to the cleaned document: the live feed is never copyable.
-  if (dom.copySourceBtn) dom.copySourceBtn.hidden = traceSelected;
-  // The footer's Copy/SVG/PNG controls follow the same rule through CSS.
-  document.body.classList.toggle('source-live', traceSelected);
+  const drawOn = sourceTabAvailable('trace');
+  const svgOn = sourceTabAvailable('svg');
+  const editOn = sourceTabAvailable('edit');
+  if (!sourceTabAvailable(state.sourceTab)) {
+    state.sourceTab = svgOn ? 'svg' : 'trace';
+  }
+  const setTab = (el, available, active) => {
+    if (!el) return;
+    el.hidden = !available;
+    el.classList.toggle('is-active', active);
+    el.setAttribute('aria-selected', String(active));
+    el.tabIndex = active ? 0 : -1;
+  };
+  setTab(dom.traceTab, drawOn, state.sourceTab === 'trace');
+  setTab(dom.svgTab, svgOn, state.sourceTab === 'svg');
+  setTab(dom.editTab, editOn, state.sourceTab === 'edit');
+  const labelledBy =
+    state.sourceTab === 'edit' ? 'editTab' : state.sourceTab === 'trace' ? 'traceTab' : 'svgTab';
+  if (dom.sourcePane) dom.sourcePane.setAttribute('aria-labelledby', labelledBy);
+  if (dom.sourceScroll) {
+    dom.sourceScroll.setAttribute(
+      'aria-label',
+      state.sourceTab === 'trace' ? 'Raw model stream' : 'SVG source',
+    );
+    dom.sourceScroll.classList.toggle('is-trace', state.sourceTab === 'trace');
+  }
   if (dom.traceAttempt) {
-    const multiple = traceSelected && state.attempts > 1;
+    const multiple = state.sourceTab === 'trace' && state.attempts > 1;
     dom.traceAttempt.hidden = !multiple;
     dom.traceAttempt.textContent = multiple
       ? `Attempt ${state.attempts} of ${state.attempts}`
@@ -2055,40 +2105,43 @@ function syncSourceTabs() {
       ? `Attempt ${state.attempts} of ${state.attempts} — final model stream (attempt 1 not saved)`
       : '';
   }
+  document.body.classList.toggle('source-live', state.sourceTab === 'trace');
+  document.body.classList.toggle('is-editing-source', state.sourceTab === 'edit');
+  if (dom.canvasSource) {
+    const labels = { trace: 'Draw', svg: 'SVG', edit: 'Edit' };
+    dom.canvasSource.hidden = !state.savedSvg || state.sourceTab === 'svg';
+    dom.canvasSource.textContent = labels[state.sourceTab] || '';
+    dom.canvasSource.title =
+      state.sourceTab === 'edit'
+        ? 'Canvas shows the saved edit'
+        : state.sourceTab === 'svg'
+          ? 'Canvas shows the saved SVG'
+          : 'Canvas shows the saved drawing';
+  }
+  syncEditBadge();
   syncLiveIndicator();
   syncReplayControls();
   syncEditorControls();
+  updateCodeMeta();
 }
 
 function updateCodeMeta() {
   const text = currentSourceText();
   const chars = text.length;
-  const loading = state.sourceTab === 'trace' && state.traceLoading && !chars;
-  if (loading) {
-    dom.sourceMeta.textContent = 'loading trace…';
-  } else {
-    const capped = state.sourceTab === 'trace' && state.rawTraceTruncated;
-    dom.sourceMeta.textContent = `${fmt.number(chars)} chars${capped && chars ? ' · capped' : ''}`;
+  const held = state.sourceTab === 'edit' && state.editor.mounted && !state.editor.valid;
+  if (dom.sourceMeta) {
+    dom.sourceMeta.textContent = `${fmt.number(chars)} chars`;
+    dom.sourceMeta.hidden = state.sourceTab === 'trace';
   }
-  const heldCopy = Boolean(state.editor.mounted && !state.editor.valid);
-  dom.copySourceBtn.disabled = !chars || heldCopy;
-  dom.copySourceBtn.title = heldCopy
-    ? 'Preview held — fix the error before copying'
-    : chars
-      ? 'Copy SVG source'
-      : 'No source yet';
-  dom.copySourceBtn.setAttribute(
-    'aria-label',
-    heldCopy ? 'Preview held, copy disabled' : chars ? 'Copy SVG source' : 'No source yet',
-  );
-  dom.copyBtn.disabled = !(state.code || state.finalSvg);
-}
-
-function renderSourcePane() {
-  dom.codePane.textContent = currentSourceText();
-  dom.sourceScroll.scrollTop = 0;
-  updateCodeMeta();
-  syncEditorSurface();
+  if (dom.copySourceBtn) {
+    dom.copySourceBtn.disabled = !chars || held || state.sourceTab === 'trace';
+    dom.copySourceBtn.title = held ? 'Fix the error to copy' : 'Copy code';
+    dom.copySourceBtn.setAttribute(
+      'aria-label',
+      held ? 'Copy disabled while the preview is held' : chars ? 'Copy code' : 'No code yet',
+    );
+  }
+  if (dom.copyBtn) dom.copyBtn.disabled = !state.finalSvg || state.sourceTab === 'trace';
 }
 
 function abortTraceFetch() {
@@ -2113,8 +2166,8 @@ function resetCodePane() {
   state.rawTraceTruncated = false;
   state.traceReady = false;
   state.sourceTab = 'svg';
-  dom.codePane.textContent = '';
-  dom.sourceScroll.scrollTop = 0;
+  if (dom.codePane) dom.codePane.textContent = '';
+  if (dom.sourceScroll) dom.sourceScroll.scrollTop = 0;
   syncSourceTabs();
   updateCodeMeta();
 }
@@ -2128,7 +2181,7 @@ function setCode(text) {
     state.codeChars = state.code.length;
     state.codeTruncated = true;
   }
-  if (state.sourceTab === 'svg') renderSourcePane();
+  if (state.sourceTab === 'trace') renderSourcePane();
   else updateCodeMeta();
 }
 
@@ -2222,17 +2275,77 @@ async function loadSessionTrace(id) {
   }
 }
 
-function setSourceTab(tab, { focus = false } = {}) {
-  const next = tab === 'trace' && sourceTraceAvailable() ? 'trace' : 'svg';
-  if (next !== 'svg' && state.editor.editing) closeEditorForNavigation();
-  if (next === 'svg') clearSvgReady();
-  // Replay controls live on the Draw tab; leaving it stops the replay
-  // rather than orphaning an animation with no visible stop button.
+function renderSourcePane() {
+  if (state.sourceTab === 'trace') {
+    if (dom.codePane) dom.codePane.textContent = state.rawTrace;
+    if (dom.sourceScroll) dom.sourceScroll.hidden = false;
+    if (dom.editorWrap) dom.editorWrap.hidden = true;
+    destroyEditor();
+  } else {
+    if (dom.sourceScroll) dom.sourceScroll.hidden = true;
+    syncEditorSurface();
+  }
+  updateCodeMeta();
+}
+
+function revealSourcePane(tab) {
+  const show = () => {
+    try {
+      const target = tab === 'edit' || tab === 'svg' ? dom.editorStatus : dom.sourceScroll;
+      (target || dom.sourceDetails).scrollIntoView({ block: 'nearest' });
+    } catch {
+      /* detached inspector */
+    }
+  };
+  window.requestAnimationFrame(show);
+  // CodeMirror measures after the first frame; re-reveal once it has height.
+  window.setTimeout(show, 180);
+}
+
+function setSourceTab(tab, { focus = false, reveal = false } = {}) {
+  const next = sourceTabAvailable(tab)
+    ? tab
+    : sourceTabAvailable('svg')
+      ? 'svg'
+      : 'trace';
+  if (next === state.sourceTab && state.editor.tab === next) {
+    syncSourceTabs();
+    renderSourcePane();
+    if (focus) {
+      const el = next === 'trace' ? dom.traceTab : next === 'edit' ? dom.editTab : dom.svgTab;
+      el?.focus();
+    }
+    if (reveal) revealSourcePane(next);
+    return;
+  }
+  flushEditSave();
   if (next !== 'trace' && state.replay.running) stopReplay();
+  if (next === 'svg') clearSvgReady();
+  if (state.sourceTab === 'edit' && next !== 'edit') {
+    // Leaving Edit discards an invalid draft; the last valid edit is kept.
+    if (state.editor.instance && !state.editor.valid) {
+      state.editor.valid = true;
+      state.editor.error = null;
+      state.editor.removed = 0;
+      hideEditorError();
+      hidePreviewHeld();
+    }
+    hideSelection();
+  }
   state.sourceTab = next;
+  if (next !== 'trace') {
+    paintDoc(activeSourceDoc());
+  } else if (!state.running) {
+    paintDoc(state.savedSvg);
+  }
+  if (dom.sourceDetails) dom.sourceDetails.open = true;
   syncSourceTabs();
-  if (next === 'trace' && dom.sourceDetails) dom.sourceDetails.open = true;
   renderSourcePane();
+  if (focus) {
+    const el = next === 'trace' ? dom.traceTab : next === 'edit' ? dom.editTab : dom.svgTab;
+    el?.focus();
+  }
+  if (reveal) revealSourcePane(next);
   if (next === 'trace') {
     window.requestAnimationFrame(() => {
       try {
@@ -2241,10 +2354,9 @@ function setSourceTab(tab, { focus = false } = {}) {
         /* detached inspector */
       }
     });
-  }
-  if (focus) (next === 'trace' ? dom.traceTab : dom.svgTab).focus();
-  if (next === 'trace' && String(state.libraryId) && !state.rawTrace && !state.traceLoading) {
-    loadSessionTrace(state.libraryId);
+    if (state.libraryId && !state.rawTrace && !state.traceLoading) {
+      loadSessionTrace(state.libraryId);
+    }
   }
 }
 
@@ -2518,57 +2630,78 @@ function stopReplay() {
 }
 
 /* ------------------------------------------------------------------ */
-/* SVG source editor                                                   */
+/* SVG source: Draw / SVG / Edit                                       */
 /* ------------------------------------------------------------------ */
 
 const EDIT_DEBOUNCE_MS = 250;
+const SAVE_DEBOUNCE_MS = 700;
 const EDIT_MAX_CHARS = 80_000;
 const EDIT_MAX_DEPTH = 160;
-const SVG_EDIT_TAGS = new Set(
-  [
-    'svg','g','defs','symbol','use','path','rect','circle','ellipse','line',
-    'polyline','polygon','text','tspan','textpath','title','desc','style',
-    'lineargradient','radialgradient','stop','pattern','clippath','mask',
-    'filter','fegaussianblur','feoffset','feblend','fecolormatrix','femerge',
-    'femergenode','fecomposite','feflood','feturbulence','fedisplacementmap',
-    'femorphology','fedropshadow','marker','image',
-  ],
-);
+const SVG_EDIT_TAGS = new Set([
+  'svg', 'g', 'defs', 'symbol', 'use', 'path', 'rect', 'circle', 'ellipse',
+  'line', 'polyline', 'polygon', 'text', 'tspan', 'textpath', 'title', 'desc',
+  'style', 'lineargradient', 'radialgradient', 'stop', 'pattern', 'clippath',
+  'mask', 'filter', 'fegaussianblur', 'feoffset', 'feblend', 'fecolormatrix',
+  'femerge', 'femergenode', 'fecomposite', 'feflood', 'feturbulence',
+  'fedisplacementmap', 'femorphology', 'fedropshadow', 'marker', 'image',
+]);
 
+function isEditingSource() {
+  return state.sourceTab === 'edit';
+}
 
+function activeSourceDoc() {
+  return isEditingSource() ? state.editSvg || state.savedSvg : state.savedSvg;
+}
 
 function svgEditorAvailable() {
   return Boolean(
-    state.sourceTab === 'svg' &&
-      state.finalSvg &&
-      state.finalSvg.length <= EDIT_MAX_CHARS &&
+    state.savedSvg &&
+      (state.sourceTab === 'svg' || state.sourceTab === 'edit') &&
       !state.running &&
-      !state.starting &&
-      !state.replay.running &&
-      !state.replay.loading,
+      !state.starting,
   );
 }
 
-/** Remember the document this edit session started from, for Revert and dirty. */
-function resetEditorIdentity(text) {
-  state.editor.original = String(text || '');
-  state.editor.dirty = false;
+/** Install the documents a session (or a finished run) owns. */
+function setSessionDocuments(saved, edit = '') {
+  state.savedSvg = String(saved || '');
+  state.editSvg = String(edit || '');
+  state.editor.lastSaved = state.editSvg;
+  state.editor.saveState = state.editSvg ? 'saved' : 'idle';
   state.editor.valid = true;
   state.editor.error = null;
   state.editor.removed = 0;
-  syncEditedMark();
+  syncEditBadge();
 }
 
-function syncEditedMark() {
-  const dirty = Boolean(state.editor.dirty);
-  if (dom.editedDot) dom.editedDot.hidden = !dirty;
-  if (dom.editedSr) dom.editedSr.hidden = !dirty;
+function clearSessionDocuments() {
+  if (state.editor.saveTimer) {
+    window.clearTimeout(state.editor.saveTimer);
+    state.editor.saveTimer = 0;
+  }
+  state.savedSvg = '';
+  state.editSvg = '';
+  state.editor.pendingSaveText = null;
+  state.editor.lastSaved = '';
+  state.editor.saveState = 'idle';
+  state.editor.valid = true;
+  state.editor.error = null;
+  state.editor.removed = 0;
+  destroyEditor();
+  syncEditBadge();
+}
+
+function syncEditBadge() {
+  const edited = Boolean(state.editSvg) && state.editSvg !== state.savedSvg;
+  if (dom.editedDot) dom.editedDot.hidden = !edited;
+  if (dom.editedSr) dom.editedSr.hidden = !edited;
 }
 
 function destroyEditor() {
-  if (state.editor.pendingTimer) {
-    window.clearTimeout(state.editor.pendingTimer);
-    state.editor.pendingTimer = 0;
+  if (state.editor.pendingApply) {
+    window.clearTimeout(state.editor.pendingApply);
+    state.editor.pendingApply = 0;
   }
   if (state.editor.instance) {
     try {
@@ -2579,285 +2712,319 @@ function destroyEditor() {
     state.editor.instance = null;
   }
   state.editor.mounted = false;
-  state.editor.editing = false;
+  state.editor.tab = null;
   state.editor.map = null;
   state.editor.hoverLine = null;
   if (dom.editorHost) dom.editorHost.replaceChildren();
   if (dom.editorWrap) {
     dom.editorWrap.hidden = true;
-    dom.editorWrap.classList.remove('is-invalid', 'is-dirty');
+    dom.editorWrap.classList.remove('is-invalid', 'is-saved', 'is-dirty', 'is-editing');
   }
   if (dom.editorError) dom.editorError.hidden = true;
   if (dom.editorSanitize) dom.editorSanitize.hidden = true;
   if (dom.previewHeld) dom.previewHeld.hidden = true;
   if (dom.sourceScroll) dom.sourceScroll.hidden = false;
   hideHoverHighlight();
+  hideSelection();
   syncEditorControls();
 }
 
 function syncEditorSurface() {
-  if (state.sourceTab === 'svg' && state.finalSvg && !state.running && !state.starting) {
-    mountSvgEditor();
+  if (!svgEditorAvailable()) {
+    if (state.editor.instance) destroyEditor();
+    if (dom.editorWrap) dom.editorWrap.hidden = true;
+    if (dom.sourceScroll) dom.sourceScroll.hidden = state.sourceTab === 'trace';
+    syncEditorControls();
     return;
   }
-  if (state.editor.editing) return;
-  if (state.editor.instance) {
-    destroyEditor();
+  const tab = state.sourceTab;
+  if (state.editor.instance && state.editor.tab === tab) {
+    if (dom.editorWrap) dom.editorWrap.hidden = false;
+    if (dom.sourceScroll) dom.sourceScroll.hidden = true;
+    updateEditorStatus();
+    syncEditorControls();
     return;
   }
-  if (dom.editorWrap) dom.editorWrap.hidden = true;
-  if (dom.sourceScroll) dom.sourceScroll.hidden = false;
-  syncEditorControls();
+  if (state.editor.instance) destroyEditor();
+  mountEditor(tab);
 }
 
-function mountSvgEditor() {
-  if (!svgEditorAvailable()) return;
-  if (!state.editor.instance) {
-    state.editor.instance = createSvgEditor({
-      parent: dom.editorHost,
-      doc: state.finalSvg,
-      onChange: handleEditorChange,
-      onHoverLine: handleEditorHover,
-      onCursor: handleEditorCursor,
-      onSubmit: doneEditing,
-      onTooLarge: (limit) => toast('warn', `That document is too large to edit (max ${fmt.number(limit)} characters).`, 'Too large', { editor: true }),
-      onTooDeep: (limit) => toast('warn', `That document nests too deeply to edit (max ${limit} levels).`, 'Too deep', { editor: true }),
-      maxChars: EDIT_MAX_CHARS,
-      maxDepth: EDIT_MAX_DEPTH,
-      editable: false,
-    });
-    if (!state.editor.original) resetEditorIdentity(state.finalSvg);
-  } else if (!state.editor.editing) {
-    state.editor.instance.setDoc(state.finalSvg);
-    state.editor.instance.setEditable(false);
-  }
+function mountEditor(tab) {
+  const editable = tab === 'edit';
+  const doc = editable ? state.editSvg || state.savedSvg : state.savedSvg;
+  state.editor.instance = createSvgEditor({
+    parent: dom.editorHost,
+    doc,
+    editable,
+    onChange: handleEditorChange,
+    onHoverLine: handleEditorHover,
+    onCursor: handleEditorCursor,
+    onHistory: updateUndoRedo,
+    onTooLarge: (limit) =>
+      toast('warn', `Too large to edit (max ${fmt.number(limit)} characters).`, 'Too large', {
+        editor: true,
+      }),
+    onTooDeep: (limit) =>
+      toast('warn', `Too deeply nested to edit (max ${limit} levels).`, 'Too deep', {
+        editor: true,
+      }),
+    maxChars: EDIT_MAX_CHARS,
+    maxDepth: EDIT_MAX_DEPTH,
+  });
+  state.editor.tab = tab;
   state.editor.mounted = true;
-  if (dom.sourceScroll) dom.sourceScroll.hidden = true;
+  state.editor.map = buildSvgMap(dom.liveSvg, doc);
   if (dom.editorWrap) dom.editorWrap.hidden = false;
-  state.editor.map = buildSvgMap(dom.liveSvg, state.editor.instance.getValue());
+  if (dom.sourceScroll) dom.sourceScroll.hidden = true;
   updateEditorStatus();
   syncEditorControls();
+  updateUndoRedo();
+  updateCodeMeta();
+  if (
+    tab === 'edit' &&
+    window.matchMedia('(max-width: 1100px)').matches
+  ) {
+    window.requestAnimationFrame(() => {
+      try {
+        dom.editorStatus?.scrollIntoView({ block: 'nearest' });
+      } catch {
+        /* detached inspector */
+      }
+    });
+  }
 }
 
 function syncEditorControls() {
-  const editing = state.editor.editing;
-  if (dom.editChip) dom.editChip.hidden = !editing;
-  if (dom.sourceTabs) dom.sourceTabs.hidden = editing;
-  if (dom.sourceMeta) dom.sourceMeta.hidden = editing;
-  if (dom.editSvgBtn) {
-    dom.editSvgBtn.hidden = editing || !(state.sourceTab === 'svg' && state.finalSvg);
-    dom.editSvgBtn.disabled = !svgEditorAvailable();
+  const editing = state.sourceTab === 'edit';
+  const hasDoc = Boolean(state.savedSvg);
+  if (dom.copySourceBtn) dom.copySourceBtn.hidden = state.sourceTab === 'trace';
+  if (dom.editorUndoBtn) dom.editorUndoBtn.hidden = !editing;
+  if (dom.editorRedoBtn) dom.editorRedoBtn.hidden = !editing;
+  if (dom.editorResetBtn) {
+    dom.editorResetBtn.hidden = !editing || !state.editSvg;
+    dom.editorResetBtn.disabled = !state.editSvg;
   }
-  if (dom.editorRevertBtn) dom.editorRevertBtn.hidden = !editing;
-  if (dom.editorDoneBtn) {
-    dom.editorDoneBtn.hidden = !editing;
-    dom.editorDoneBtn.disabled = editing && !state.editor.valid;
+  if (!hasDoc) {
+    if (dom.editorUndoBtn) dom.editorUndoBtn.hidden = true;
+    if (dom.editorRedoBtn) dom.editorRedoBtn.hidden = true;
+    if (dom.editorResetBtn) dom.editorResetBtn.hidden = true;
   }
 }
 
-function enterEditMode() {
-  if (!svgEditorAvailable() || state.editor.editing) return;
-  mountSvgEditor();
-  if (!state.editor.instance) return;
-  state.editor.editing = true;
-  state.editor.valid = true;
-  state.editor.error = null;
-  state.editor.removed = 0;
-  if (dom.editorError) dom.editorError.hidden = true;
-  if (dom.editorSanitize) dom.editorSanitize.hidden = true;
-  if (dom.previewHeld) dom.previewHeld.hidden = true;
-  state.editor.instance.setEditable(true);
-  syncEditorControls();
+/* --------------------------------------------------------------- saving */
+
+function scheduleEditSave(text) {
+  state.editor.pendingSaveText = text;
+  state.editor.saveState = 'dirty';
+  if (state.editor.saveTimer) window.clearTimeout(state.editor.saveTimer);
+  state.editor.saveTimer = window.setTimeout(() => {
+    state.editor.saveTimer = 0;
+    saveEditNow();
+  }, SAVE_DEBOUNCE_MS);
   updateEditorStatus();
-  state.editor.instance.focus();
-  window.requestAnimationFrame(() => {
+}
+
+function flushEditSave() {
+  if (!state.editor.saveTimer) return;
+  window.clearTimeout(state.editor.saveTimer);
+  state.editor.saveTimer = 0;
+  saveEditNow();
+}
+
+async function saveEditNow() {
+  const text = state.editor.pendingSaveText;
+  const id = state.libraryId ? String(state.libraryId) : '';
+  if (!id) {
+    state.editor.saveState = 'local';
+    updateEditorStatus();
+    return;
+  }
+  if (text == null || text === state.editor.lastSaved) {
+    state.editor.saveState = state.editor.lastSaved ? 'saved' : 'idle';
+    updateEditorStatus();
+    return;
+  }
+  state.editor.saveState = 'saving';
+  updateEditorStatus();
+  const seq = state.editor.saveSeq + 1;
+  state.editor.saveSeq = seq;
+  const request = (async () => {
     try {
-      dom.editorWrap?.scrollIntoView({ block: 'nearest' });
+      const res = await fetch(`/api/library/${encodeURIComponent(id)}/edit`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ svg: text }),
+      });
+      if (seq !== state.editor.saveSeq) return;
+      if (!res.ok) throw new Error(`save ${res.status}`);
+      state.editor.lastSaved = text;
+      state.editor.pendingSaveText = null;
+      state.editor.saveState = 'saved';
     } catch {
-      /* detached inspector */
+      if (seq !== state.editor.saveSeq) return;
+      state.editor.saveState = 'error';
+    } finally {
+      if (state.editor.savePromise === request) state.editor.savePromise = null;
+      updateEditorStatus();
     }
-  });
-  announce('Editing the SVG source.');
+  })();
+  state.editor.savePromise = request;
+  await request;
 }
 
-/** Recreate the CodeMirror view. Reconfiguring history does not clear the
- * undo stack (the field is a module singleton), but a fresh view always does,
- * so leaving edit mode cannot resurrect a discarded draft with Cmd+Z. */
-function rebuildEditorView() {
-  const shouldMount =
-    state.sourceTab === 'svg' && Boolean(state.finalSvg) && !state.running && !state.starting;
-  destroyEditor();
-  if (shouldMount) mountSvgEditor();
-}
-
-function flushEditorDraft() {
-  if (!state.editor.pendingTimer) return;
-  window.clearTimeout(state.editor.pendingTimer);
-  state.editor.pendingTimer = 0;
-  if (state.editor.instance) applyEditorDraft(state.editor.instance.getValue());
-}
-
-function doneEditing() {
-  if (!state.editor.editing) return;
-  flushEditorDraft();
-  if (!state.editor.valid) {
-    jumpToEditorError();
-    announce('Fix the SVG error before finishing.');
-    return;
-  }
-  state.editor.editing = false;
-  disarmRevert();
-  rebuildEditorView();
-  syncEditorControls();
-  updateEditorStatus();
-  toast('info', 'Draft applied — this window only. Export to keep it.', 'Draft applied', { editor: true });
-  dom.svgTab?.focus({ preventScroll: true });
-}
-
-function restoreOriginalDocument() {
-  const original = state.editor.original;
-  if (!original || !state.editor.instance) return;
-  state.editor.instance.setDoc(original);
-  let root = null;
-  try {
-    const parsed = new DOMParser().parseFromString(original, 'image/svg+xml');
-    if (!parsed.querySelector('parsererror')) root = parsed.documentElement;
-  } catch {
-    root = null;
-  }
-  if (!root || String(root.localName || '').toLowerCase() !== 'svg') {
-    restoreEditorDoc(original);
-    return;
-  }
-  swapStageRoot(document.importNode(root, true));
-  state.finalSvg = original;
-  state.validated = true;
-  state.invalid = false;
-  state.stats.elements = countElements(dom.liveSvg);
-  state.stats.bytes = artifactTelemetry(original).bytes;
-  state.editor.valid = true;
-  state.editor.error = null;
-  state.editor.removed = 0;
-  state.editor.dirty = false;
-  state.editor.map = buildSvgMap(dom.liveSvg, original);
-  hideEditorError();
-  hidePreviewHeld();
-  showSanitizer(0);
-  syncEditedMark();
-  updateEditorStatus();
-  updateStatsUI();
-  updateCanvasMeta();
-  updateCodeMeta();
-  updateControls();
-}
-
-function revertEditing() {
-  if (!state.editor.editing) return;
-  // Revert throws away every edit: require a second, deliberate click.
-  if (!revertArmed) {
-    revertArmed = true;
-    if (dom.editorRevertBtn) {
-      dom.editorRevertBtn.textContent = 'Confirm revert';
-      dom.editorRevertBtn.title = 'Click again to discard all edits and restore the loaded SVG';
-    }
-    revertTimer = window.setTimeout(disarmRevert, 3500);
-    announce('Press Revert again to discard all edits and restore the loaded SVG.');
-    return;
-  }
-  disarmRevert();
-  restoreOriginalDocument();
-  state.editor.dirty = false;
-  state.editor.editing = false;
-  rebuildEditorView();
-  syncEditorControls();
-  updateEditorStatus();
-  toast('info', 'Reverted to the document as it was loaded.', 'Edits reverted', { editor: true });
-  dom.svgTab?.focus({ preventScroll: true });
-}
-
-/** Leaving the editor for another view/session: keep valid work, drop a broken draft. */
-function closeEditorForNavigation({ announce: announceApplied = false } = {}) {
-  if (!state.editor.editing) return;
-  flushEditorDraft();
-  const dropped = !state.editor.valid;
-  const applied = !dropped && state.editor.dirty;
-  if (dropped) {
-    if (state.editor.instance) state.editor.instance.setDoc(state.finalSvg);
-    state.editor.valid = true;
-    state.editor.error = null;
-    state.editor.dirty = state.finalSvg !== state.editor.original;
-    hideEditorError();
-    hidePreviewHeld();
-    syncEditedMark();
-    updateCanvasMeta();
-    updateControls();
-  }
-  state.editor.editing = false;
-  if (state.sourceTab === 'svg') rebuildEditorView();
-  else if (state.editor.instance) state.editor.instance.setEditable(false);
-  syncEditorControls();
-  updateEditorStatus();
-  if (dropped) {
-    toast('warn', 'Unapplied changes were discarded. The canvas kept the last valid SVG.', 'Draft discarded', { editor: true });
-  } else if (announceApplied && applied) {
-    toast('info', 'Draft applied — this window only. Export to keep it.', 'Draft applied', { editor: true });
-  }
-}
-
-function restoreEditorDoc(text) {
-  if (!state.editor.instance) return;
-  state.editor.instance.setDoc(text);
-  applyEditorDraft(text);
-}
-
-let revertArmed = false;
-let revertTimer = 0;
-
-function disarmRevert() {
-  revertArmed = false;
-  if (revertTimer) {
-    window.clearTimeout(revertTimer);
-    revertTimer = 0;
-  }
-  if (dom.editorRevertBtn) {
-    dom.editorRevertBtn.textContent = 'Revert';
-    dom.editorRevertBtn.title = 'Discard all edits and restore the loaded SVG';
-  }
-}
+/* --------------------------------------------------------------- drafts */
 
 function handleEditorChange(text) {
-  if (!state.editor.editing) return;
-  // Dirty must flip on the keystroke, not after the debounce: navigation can
-  // happen inside the 250ms window and would otherwise skip the discard guard.
-  state.editor.dirty = text !== state.editor.original;
-  if (dom.editedDot) dom.editedDot.hidden = !state.editor.dirty;
-  if (state.editor.pendingTimer) window.clearTimeout(state.editor.pendingTimer);
-  state.editor.pendingTimer = window.setTimeout(() => {
-    state.editor.pendingTimer = 0;
+  if (state.sourceTab !== 'edit') return;
+  if (state.editor.pendingApply) window.clearTimeout(state.editor.pendingApply);
+  state.editor.pendingApply = window.setTimeout(() => {
+    state.editor.pendingApply = 0;
     applyEditorDraft(text);
   }, EDIT_DEBOUNCE_MS);
+  updateUndoRedo();
 }
 
 function handleEditorCursor(line, column) {
   state.editor.cursor = { line, column };
   if (state.editor.mounted) updateEditorStatus();
-  if (!state.editor.editing || !state.editor.map) return;
-  if (state.editor.caretTimer) window.clearTimeout(state.editor.caretTimer);
-  state.editor.caretTimer = window.setTimeout(() => {
-    state.editor.caretTimer = 0;
-    const current = state.editor.cursor.line;
-    if (!state.editor.editing || !state.editor.map) return;
-    const element = elementForLine(state.editor.map, current);
-    if (!element) {
-      hideHoverHighlight();
-      return;
-    }
-    setEditorHoverLine(lineForElement(state.editor.map, element) || current);
-    showHoverHighlight(element);
-  }, 420);
 }
 
-/* ---------------------------------------------------------------- parse */
+function applyEditorDraft(text) {
+  if (state.sourceTab !== 'edit') return;
+  const wasValid = state.editor.valid;
+  const result = validateEditedSvg(text);
+  if (!result.ok) {
+    state.editor.valid = false;
+    state.editor.error = result.error;
+    showPreviewHeld(true);
+    showEditorError(result.error);
+    updateEditorStatus();
+    updateCanvasMeta();
+    updateControls();
+    if (wasValid) {
+      window.requestAnimationFrame(() => {
+        try {
+          dom.editorStatus?.scrollIntoView({ block: 'nearest' });
+        } catch {
+          /* detached inspector */
+        }
+      });
+    }
+    return;
+  }
+
+  let root;
+  try {
+    root = document.importNode(result.root, true);
+    swapStageRoot(root);
+  } catch {
+    state.editor.valid = false;
+    state.editor.error = { line: null, column: null, message: 'The SVG could not be rendered.' };
+    showPreviewHeld(true);
+    showEditorError(state.editor.error);
+    updateEditorStatus();
+    return;
+  }
+
+  state.editSvg = text;
+  state.finalSvg = result.text;
+  state.validated = true;
+  state.invalid = false;
+  state.stats.elements = countElements(root);
+  state.stats.bytes = artifactTelemetry(result.text).bytes;
+  state.editor.valid = true;
+  state.editor.error = null;
+  state.editor.removed = result.removed;
+  state.editor.map = buildSvgMap(dom.liveSvg, text);
+  state.editor.hoverLine = null;
+
+  hideEditorError();
+  hidePreviewHeld();
+  if (!state.drag) hideSelection();
+  showSanitizer(result.removed, result.removedNames || []);
+  if (compareIsActive()) renderCompareLayers();
+  syncEditBadge();
+  updateEditorStatus();
+  updateStatsUI();
+  updateCanvasMeta();
+  updateCodeMeta();
+  updateControls();
+  scheduleEditSave(result.text);
+}
+
+/* ------------------------------------------------------------- undo/redo */
+
+function updateUndoRedo() {
+  const editing = state.sourceTab === 'edit';
+  const instance = state.editor.instance;
+  const canUndo = Boolean(editing && instance && instance.canUndo());
+  const canRedo = Boolean(editing && instance && instance.canRedo());
+  if (dom.editorUndoBtn) {
+    dom.editorUndoBtn.hidden = !editing;
+    dom.editorUndoBtn.disabled = !canUndo;
+  }
+  if (dom.editorRedoBtn) {
+    dom.editorRedoBtn.hidden = !editing;
+    dom.editorRedoBtn.disabled = !canRedo;
+  }
+}
+
+function editorUndo() {
+  if (!state.editor.instance || state.sourceTab !== 'edit') return;
+  state.editor.instance.undo();
+  updateUndoRedo();
+}
+
+function editorRedo() {
+  if (!state.editor.instance || state.sourceTab !== 'edit') return;
+  state.editor.instance.redo();
+  updateUndoRedo();
+}
+
+async function resetEdit() {
+  if (!state.libraryId || !state.editSvg) return;
+  const confirmed = await askConfirm({
+    kicker: 'Edit',
+    title: 'Remove the saved edit?',
+    copy: 'The Edit tab goes back to the SVG document.',
+    confirm: 'Remove edit',
+  });
+  if (!confirmed) return;
+  if (state.editor.saveTimer) {
+    window.clearTimeout(state.editor.saveTimer);
+    state.editor.saveTimer = 0;
+  }
+  state.editor.pendingSaveText = null;
+  state.editor.saveSeq += 1;
+  if (state.editor.savePromise) {
+    try {
+      await state.editor.savePromise;
+    } catch {
+      /* the delete still has to run */
+    }
+  }
+  const id = String(state.libraryId);
+  try {
+    await fetch(`/api/library/${encodeURIComponent(id)}/edit`, { method: 'DELETE' });
+  } catch {
+    /* best effort */
+  }
+  state.editSvg = '';
+  state.editor.lastSaved = '';
+  state.editor.saveState = 'idle';
+  syncEditBadge();
+  if (state.sourceTab === 'edit') {
+    state.finalSvg = state.savedSvg;
+    paintDoc(state.savedSvg);
+    destroyEditor();
+    syncEditorSurface();
+  }
+  updateEditorStatus();
+  updateControls();
+  updateCodeMeta();
+  if (compareIsActive()) renderCompareLayers();
+  toast('info', 'Edit removed.', 'Edit');
+}
 
 function parserErrorInfo(text) {
   const match = /error on line (\d+) at column (\d+):\s*([^\n]+)/i.exec(text || '');
@@ -2970,6 +3137,20 @@ function validateEditedSvg(text) {
     el.remove();
     hardenedNames.push('style');
   }
+  // Remove external <use> references before URL attributes are stripped; once
+  // the href is gone an empty use cannot be distinguished from a local one.
+  let unsafeUses = 0;
+  for (const el of Array.from(cleanRoot.querySelectorAll('use'))) {
+    const href = String(el.getAttribute('href') || '').trim();
+    const xlink = String(el.getAttribute('xlink:href') || '').trim();
+    if ([href, xlink].some((value) => value && !value.startsWith('#'))) {
+      unsafeUses += 1;
+      el.remove();
+    }
+  }
+  if (unsafeUses) {
+    removedItems.push({ element: { nodeType: 1, localName: 'use' } });
+  }
   for (const el of [cleanRoot, ...cleanRoot.querySelectorAll('*')]) {
     for (const attr of Array.from(el.attributes)) {
       const name = attr.name.toLowerCase();
@@ -2989,18 +3170,6 @@ function validateEditedSvg(text) {
         hardenedNames.push('url');
       }
     }
-  }
-  let unsafeUses = 0;
-  for (const el of Array.from(cleanRoot.querySelectorAll('use'))) {
-    const href = String(el.getAttribute('href') || '').trim();
-    const xlink = String(el.getAttribute('xlink:href') || '').trim();
-    if ([href, xlink].some((value) => value && !value.startsWith('#'))) {
-      unsafeUses += 1;
-      el.remove();
-    }
-  }
-  if (unsafeUses) {
-    removedItems.push({ element: { nodeType: 1, localName: 'use' } });
   }
   if (hardenedNames.length || prunedNames.length || unsafeUses) {
     clean = new XMLSerializer().serializeToString(cleanRoot);
@@ -3028,74 +3197,102 @@ function validateEditedSvg(text) {
   return { ok: true, root: cleanRoot, text: clean, removed, removedNames };
 }
 
-function applyEditorDraft(text) {
-  const draft = String(text ?? '');
-  const wasValid = state.editor.valid;
-  const result = validateEditedSvg(draft);
-  if (!result.ok) {
-    state.editor.valid = false;
-    state.editor.error = result.error;
-    state.editor.dirty = draft !== state.editor.original;
-    syncEditedMark();
-    clearSanitizerNotice();
-    showPreviewHeld(true);
-    showEditorError(result.error);
-    updateEditorStatus();
+
+/* --------------------------------------------------------------- status */
+
+function paintDoc(text) {
+  const doc = String(text || '');
+  if (!doc) {
+    prepareFreshCanvas();
+    state.finalSvg = '';
+    state.stats.elements = 0;
+    state.stats.bytes = 0;
+    hideHoverHighlight();
+    hideSelection();
+    updateStatsUI();
     updateCanvasMeta();
     updateControls();
-    if (wasValid) {
-      window.requestAnimationFrame(() => {
-        try {
-          dom.editorStatus?.scrollIntoView({ block: 'nearest' });
-        } catch {
-          /* detached inspector */
-        }
-      });
-    }
+    updateCodeMeta();
     return;
   }
-  commitEditedSvg(draft, result);
-}
-
-function commitEditedSvg(draft, result) {
   let root;
   try {
-    root = document.importNode(result.root, true);
-    swapStageRoot(root);
+    root = parseSvgText(doc);
   } catch {
-    state.editor.valid = false;
-    state.editor.error = { line: null, column: null, message: 'The SVG could not be rendered.' };
-    showPreviewHeld(true);
-    showEditorError(state.editor.error);
-    updateEditorStatus();
     return;
   }
-
-  state.finalSvg = result.text;
+  const stripped = hardenSvgRoot(root);
+  swapStageRoot(root);
+  state.finalSvg = stripped ? new XMLSerializer().serializeToString(root) : doc;
   state.validated = true;
   state.invalid = false;
   state.stats.elements = countElements(root);
-  const artifact = artifactTelemetry(result.text);
-  state.stats.bytes = artifact.bytes;
-  state.editor.valid = true;
-  state.editor.error = null;
-  state.editor.removed = result.removed;
-  state.editor.dirty = draft !== state.editor.original;
-  state.editor.map = buildSvgMap(dom.liveSvg, draft);
-  state.editor.hoverLine = null;
-
-  hideEditorError();
-  hidePreviewHeld();
-  showSanitizer(result.removed, result.removedNames || []);
-  syncEditedMark();
-  updateEditorStatus();
+  state.stats.bytes = artifactTelemetry(state.finalSvg).bytes;
+  hideHoverHighlight();
+  hideSelection();
   updateStatsUI();
   updateCanvasMeta();
-  updateCodeMeta();
   updateControls();
+  updateCodeMeta();
+  if (compareIsActive()) renderCompareLayers();
 }
 
-/* --------------------------------------------------------------- status */
+function updateEditorStatus() {
+  if (!dom.editorWrap) return;
+  const editing = state.sourceTab === 'edit';
+  const valid = state.editor.valid;
+  const removed = state.editor.removed || 0;
+  const save = state.editor.saveState;
+  dom.editorWrap.classList.toggle('is-editing', editing);
+  dom.editorWrap.classList.toggle('is-invalid', !valid);
+  dom.editorWrap.classList.toggle('is-sanitized', valid && removed > 0);
+  dom.editorWrap.classList.toggle(
+    'is-dirty',
+    editing && (save === 'dirty' || save === 'saving' || save === 'error'),
+  );
+  dom.editorWrap.classList.toggle('is-saved', editing && save === 'saved' && Boolean(state.editSvg));
+
+  if (dom.editorValid) {
+    if (!valid && state.editor.error) {
+      dom.editorValid.textContent = state.editor.error.line
+        ? `Invalid · ${state.editor.error.line}:${state.editor.error.column || 1}`
+        : 'Invalid';
+    } else {
+      const count = fmt.number(state.stats.elements || 0);
+      dom.editorValid.textContent = removed > 0 ? `Sanitized · ${count}` : `Valid · ${count}`;
+    }
+  }
+  if (dom.editorMeta) {
+    if (!editing) {
+      dom.editorMeta.textContent = 'Read-only';
+    } else if (!valid) {
+      dom.editorMeta.textContent = 'Fix error';
+    } else if (state.editor.selection) {
+      dom.editorMeta.textContent = 'Move · corners resize';
+    } else if (!state.editSvg) {
+      dom.editorMeta.textContent = 'No edits';
+    } else if (save === 'saving') {
+      dom.editorMeta.textContent = 'Saving…';
+    } else if (save === 'dirty') {
+      dom.editorMeta.textContent = 'Unsaved';
+    } else if (save === 'error') {
+      dom.editorMeta.textContent = 'Not saved';
+    } else if (save === 'local') {
+      dom.editorMeta.textContent = 'Local only';
+    } else if (save === 'saved') {
+      dom.editorMeta.textContent = 'Saved';
+    } else {
+      const cursor = state.editor.cursor || { line: 1, column: 1 };
+      dom.editorMeta.textContent = `L${cursor.line}:${cursor.column}`;
+    }
+  }
+  if (dom.editorResetBtn) {
+    dom.editorResetBtn.hidden = !editing || !state.editSvg;
+    dom.editorResetBtn.disabled = !state.editSvg;
+  }
+  syncEditBadge();
+  updateUndoRedo();
+}
 
 function setEditorAriaInvalid(invalid) {
   const content = dom.editorHost ? dom.editorHost.querySelector('.cm-content') : null;
@@ -3158,7 +3355,7 @@ function showSanitizer(count, names = []) {
     return;
   }
   const list = names.length ? `: ${names.join(', ')}` : '';
-  const visible = `${count} unsafe ${count === 1 ? 'item' : 'items'} removed from preview and export${list}. The draft is unchanged.`;
+  const visible = `${count} unsafe ${count === 1 ? 'item' : 'items'} removed${list}.`;
   dom.editorSanitize.textContent = visible;
   dom.editorSanitize.hidden = false;
   if (state.editor.sanitizedMessage !== visible) {
@@ -3176,64 +3373,6 @@ function clearSanitizerNotice() {
   state.editor.sanitizedMessage = '';
 }
 
-function updateEditorStatus() {
-  if (!dom.editorWrap) return;
-  const editing = state.editor.editing;
-  const valid = state.editor.valid;
-  const dirty = state.editor.dirty;
-  const removed = state.editor.removed || 0;
-  dom.editorWrap.classList.toggle('is-editing', editing);
-  dom.editorWrap.classList.toggle('is-invalid', !valid);
-  dom.editorWrap.classList.toggle('is-dirty', dirty);
-  dom.editorWrap.classList.toggle('is-sanitized', valid && removed > 0);
-  if (dom.editorValid) {
-    if (!valid && state.editor.error) {
-      dom.editorValid.textContent = state.editor.error.line
-        ? `Invalid · ${state.editor.error.line}:${state.editor.error.column || 1}`
-        : 'Invalid SVG';
-    } else {
-      const count = fmt.number(state.stats.elements || 0);
-      const noun = (state.stats.elements || 0) === 1 ? 'element' : 'elements';
-      dom.editorValid.textContent = removed > 0
-        ? `Sanitized · ${count} ${noun}`
-        : `Valid · ${count} ${noun}`;
-    }
-  }
-  if (dom.editorMeta) {
-    const cursor = state.editor.cursor || { line: 1, column: 1 };
-    if (!editing) {
-      dom.editorMeta.textContent = dirty ? 'Read-only · draft not saved' : 'Read-only · Edit to change';
-    } else if (!valid) {
-      dom.editorMeta.textContent = 'Fix error';
-    } else {
-      dom.editorMeta.textContent = removed > 0
-        ? 'Unsaved'
-        : dirty
-          ? 'Edited · unsaved'
-          : `L${cursor.line}:${cursor.column}`;
-    }
-  }
-  if (dom.editorDraftNote) {
-    dom.editorDraftNote.hidden = !editing;
-    const narrow = window.matchMedia('(max-width: 760px)').matches;
-    dom.editorDraftNote.textContent = valid
-      ? narrow
-        ? 'Draft · preview behind this panel · not saved to Sessions'
-        : 'Draft · previews live · not saved to Sessions'
-      : 'Preview paused · showing the last valid SVG · not saved';
-  }
-  if (dom.editorDoneBtn) {
-    const blocked = editing && !valid;
-    dom.editorDoneBtn.disabled = blocked;
-    dom.editorDoneBtn.title = blocked ? 'Fix the XML error to finish' : 'Finish editing (⌘↵)';
-    dom.editorDoneBtn.setAttribute(
-      'aria-describedby',
-      blocked ? 'sourceEditHelp editorErrorText' : 'sourceEditHelp',
-    );
-  }
-  syncEditedMark();
-}
-
 function jumpToEditorError() {
   const error = state.editor.error;
   if (state.editor.instance && error && error.line) {
@@ -3243,7 +3382,242 @@ function jumpToEditorError() {
   state.editor.instance?.focus();
 }
 
-/* ---------------------------------------------------------------- hover */
+function hideSelection() {
+  if (dom.editSelection) {
+    dom.editSelection.hidden = true;
+    dom.editSelection.classList.remove('is-dragging');
+  }
+  state.editor.selection = null;
+  state.drag = null;
+  if (state.editor.mounted) updateEditorStatus();
+}
+
+/** Position the canvas selection box over the selected element. The box lives
+ * inside .paper, which CSS-zooms, so screen deltas are divided by the zoom. */
+function updateSelectionOverlay() {
+  if (!dom.editSelection) return;
+  const selection = state.editor.selection;
+  if (
+    !selection ||
+    !selection.element ||
+    !selection.element.isConnected ||
+    state.sourceTab !== 'edit' ||
+    compareIsActive()
+  ) {
+    dom.editSelection.hidden = true;
+    return;
+  }
+  const paperRect = dom.paper.getBoundingClientRect();
+  const rect = selection.element.getBoundingClientRect();
+  const zoom = state.zoom || 1;
+  // Clip the box to the paper so the corner handles always stay hittable;
+  // artwork that reaches past the viewBox would otherwise put them outside.
+  const left = Math.max(0, (rect.left - paperRect.left) / zoom);
+  const top = Math.max(0, (rect.top - paperRect.top) / zoom);
+  const right = Math.min(
+    paperRect.width / zoom,
+    (rect.right - paperRect.left) / zoom,
+  );
+  const bottom = Math.min(
+    paperRect.height / zoom,
+    (rect.bottom - paperRect.top) / zoom,
+  );
+  const width = right - left;
+  const height = bottom - top;
+  if (!(width > 2) || !(height > 2)) {
+    dom.editSelection.hidden = true;
+    return;
+  }
+  dom.editSelection.style.left = `${left}px`;
+  dom.editSelection.style.top = `${top}px`;
+  dom.editSelection.style.width = `${width}px`;
+  dom.editSelection.style.height = `${height}px`;
+  dom.editSelection.hidden = false;
+}
+
+function selectCanvasElement(element) {
+  if (!isEditingSource() || compareIsActive() || !state.editor.map) return;
+  const record = state.editor.map.nodeLines.get(element);
+  if (!record) {
+    hideSelection();
+    return;
+  }
+  state.editor.selection = { element, line: record.start, record };
+  hideHoverHighlight();
+  updateSelectionOverlay();
+  updateEditorStatus();
+}
+
+function setTagAttribute(tagText, name, value) {
+  const escaped = String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;');
+  const pattern = new RegExp(`\\s${name}\\s*=\\s*("[^"]*"|'[^']*')`);
+  if (pattern.test(tagText)) {
+    return tagText.replace(pattern, ` ${name}="${escaped}"`);
+  }
+  return tagText.replace(/\s*\/?>$/, (match) => ` ${name}="${escaped}"${match}`);
+}
+
+function commitCanvasTransform(record, transform) {
+  const instance = state.editor.instance;
+  if (!instance || !record) return;
+  const text = instance.getValue();
+  const from = Math.max(0, Math.min(record.startOffset, text.length));
+  const to = Math.max(from, Math.min(record.endOffset, text.length));
+  const tag = text.slice(from, to);
+  if (!tag) return;
+  const updated = setTagAttribute(tag, 'transform', transform);
+  if (updated === tag) return;
+  const line = record.start;
+  instance.replaceRange(from, to, updated);
+  applyEditorDraft(instance.getValue());
+  // Re-render replaced the node: re-select the same source line so the handles
+  // stay available for a second move or resize.
+  const next = state.editor.map ? elementForLine(state.editor.map, line) : null;
+  if (next) selectCanvasElement(next);
+  else hideSelection();
+}
+
+function canvasDragPoint(event, element) {
+  const parent = element && element.parentNode;
+  const ctm = parent && parent.getScreenCTM ? parent.getScreenCTM() : null;
+  if (!ctm) return null;
+  try {
+    return new DOMPoint(event.clientX, event.clientY).matrixTransform(ctm.inverse());
+  } catch {
+    return null;
+  }
+}
+
+function startMoveDrag(event, element, record) {
+  const point = canvasDragPoint(event, element);
+  if (!point) return;
+  state.drag = {
+    mode: 'move',
+    element,
+    record,
+    base: element.getAttribute('transform') || '',
+    start: point,
+    pending: '',
+    moved: 0,
+    pointerId: event.pointerId,
+  };
+  dom.editSelection.classList.add('is-dragging');
+}
+
+function startResizeDrag(event, element, record) {
+  const point = canvasDragPoint(event, element);
+  if (!point) return;
+  const parent = element.parentNode;
+  const parentCTM = parent && parent.getScreenCTM ? parent.getScreenCTM() : null;
+  const elementCTM = element.getCTM ? element.getCTM() : null;
+  if (!parentCTM || !elementCTM) return;
+  let center;
+  try {
+    const bbox = element.getBBox();
+    const toParent = parentCTM.inverse().multiply(elementCTM);
+    center = new DOMPoint(
+      bbox.x + bbox.width / 2,
+      bbox.y + bbox.height / 2,
+    ).matrixTransform(toParent);
+  } catch {
+    return;
+  }
+  const startDist = Math.max(0.001, Math.hypot(point.x - center.x, point.y - center.y));
+  state.drag = {
+    mode: 'resize',
+    element,
+    record,
+    base: element.getAttribute('transform') || '',
+    center,
+    startDist,
+    pending: '',
+    moved: 0,
+    pointerId: event.pointerId,
+  };
+  dom.editSelection.classList.add('is-dragging');
+}
+
+function handleCanvasPointerDown(event) {
+  if (event.button !== 0) return;
+  if (!isEditingSource() || compareIsActive() || state.running || state.replay.running) return;
+  if (!(event.target instanceof Element) || !event.target.closest('#liveSvg')) {
+    return;
+  }
+  const target = event.target.closest('#liveSvg *');
+  if (!target || target === dom.liveSvg) {
+    hideSelection();
+    return;
+  }
+  if (!state.editor.map) return;
+  const record = state.editor.map.nodeLines.get(target);
+  if (!record) {
+    hideSelection();
+    return;
+  }
+  event.preventDefault();
+  selectCanvasElement(target);
+  startMoveDrag(event, target, record);
+  try {
+    target.setPointerCapture(event.pointerId);
+  } catch {
+    /* ignore */
+  }
+}
+
+function handleCanvasPointerMove(event) {
+  const drag = state.drag;
+  if (!drag) return;
+  const point = canvasDragPoint(event, drag.element);
+  if (!point) return;
+  if (drag.mode === 'move') {
+    const dx = point.x - drag.start.x;
+    const dy = point.y - drag.start.y;
+    if (Math.hypot(dx, dy) < 0.01) return;
+    const round = (value) => Math.round(value * 100) / 100;
+    const base = drag.base ? ` ${drag.base}` : '';
+    drag.pending = `translate(${round(dx)} ${round(dy)})${base}`;
+    drag.moved = Math.hypot(dx, dy);
+  } else if (drag.mode === 'resize') {
+    const distance = Math.hypot(point.x - drag.center.x, point.y - drag.center.y);
+    const scale = Math.max(0.05, Math.min(20, distance / drag.startDist));
+    if (Math.abs(scale - 1) < 0.001) return;
+    const round = (value) => Math.round(value * 1000) / 1000;
+    const base = drag.base ? ` ${drag.base}` : '';
+    drag.pending = `translate(${round(drag.center.x)} ${round(drag.center.y)}) scale(${round(scale)}) translate(${round(-drag.center.x)} ${round(-drag.center.y)})${base}`;
+    drag.moved = Math.abs(scale - 1) * 100;
+  }
+  if (!drag.pending) return;
+  drag.element.setAttribute('transform', drag.pending);
+  updateSelectionOverlay();
+}
+
+function handleCanvasPointerUp() {
+  const drag = state.drag;
+  if (!drag) return;
+  state.drag = null;
+  dom.editSelection.classList.remove('is-dragging');
+  if (!drag.pending || drag.moved < 0.5) return;
+  commitCanvasTransform(drag.record, drag.pending);
+}
+
+function handleSelectionHandleDown(event) {
+  const selection = state.editor.selection;
+  if (!selection || !selection.element || !selection.record) return;
+  if (event.button !== 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  startResizeDrag(event, selection.element, selection.record);
+  if (!state.drag) return;
+  try {
+    event.target.setPointerCapture(event.pointerId);
+  } catch {
+    /* ignore */
+  }
+}
+
 
 function hideHoverHighlight() {
   if (dom.editHoverBox) dom.editHoverBox.hidden = true;
@@ -3324,7 +3698,7 @@ function handleEditorHover(line) {
 }
 
 function handleCanvasHover(event) {
-  if (!state.editor.mounted || !state.editor.map || state.sourceTab !== 'svg') return;
+  if (!state.editor.mounted || !state.editor.map || state.sourceTab === 'trace') return;
   const target = event.target;
   if (!(target instanceof Element)) return;
   let node = target;
@@ -3369,6 +3743,296 @@ function clearCanvasHover() {
   }
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Layout, canvas zoom, compare slider                                 */
+/* ------------------------------------------------------------------ */
+
+function setPanelCollapsed(kind, collapsed, { persist = true } = {}) {
+  const rail = kind === 'rail';
+  const cls = rail ? 'rail-collapsed' : 'inspector-collapsed';
+  document.body.classList.toggle(cls, Boolean(collapsed));
+  const btn = rail ? dom.railCollapseBtn : dom.inspectorCollapseBtn;
+  if (btn) {
+    const label = `${collapsed ? 'Show' : 'Hide'} ${rail ? 'setup' : 'inspector'}`;
+    btn.setAttribute('aria-pressed', String(Boolean(collapsed)));
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+  }
+  if (persist) {
+    try {
+      window.localStorage.setItem(
+        `vixel.${rail ? 'rail' : 'inspector'}Collapsed`,
+        collapsed ? '1' : '0',
+      );
+    } catch {
+      /* private mode */
+    }
+  }
+}
+
+function initLayoutToggles() {
+  let rail = false;
+  let inspector = false;
+  try {
+    rail = window.localStorage.getItem('vixel.railCollapsed') === '1';
+    inspector = window.localStorage.getItem('vixel.inspectorCollapsed') === '1';
+  } catch {
+    /* private mode */
+  }
+  setPanelCollapsed('rail', rail, { persist: false });
+  setPanelCollapsed('inspector', inspector, { persist: false });
+  dom.railCollapseBtn?.addEventListener('click', () => {
+    setPanelCollapsed('rail', !document.body.classList.contains('rail-collapsed'));
+  });
+  dom.inspectorCollapseBtn?.addEventListener('click', () => {
+    setPanelCollapsed(
+      'inspector',
+      !document.body.classList.contains('inspector-collapsed'),
+    );
+  });
+}
+
+function setZoom(value) {
+  const next = Math.min(4, Math.max(0.25, Math.round(Number(value) * 100) / 100));
+  state.zoom = next;
+  if (dom.paper) dom.paper.style.zoom = String(next);
+  if (dom.paperWrap) dom.paperWrap.classList.toggle('is-zoomed', Math.abs(next - 1) > 0.001);
+  if (dom.zoomFitBtn) {
+    dom.zoomFitBtn.textContent = `${Math.round(next * 100)}%`;
+    dom.zoomFitBtn.title = Math.abs(next - 1) > 0.001 ? 'Reset zoom' : 'Fit canvas';
+  }
+  updateSelectionOverlay();
+}
+
+function compareImageUrl() {
+  if (state.preview.status === 'ready' && state.preview.url) return state.preview.url;
+  if (state.image && state.image.url) return state.image.url;
+  if (state.demoPreview && state.demoPreview.url) return state.demoPreview.url;
+  if (state.demoSourceUrl) return state.demoSourceUrl;
+  if (state.underlayUrl) return state.underlayUrl;
+  if (state.loadedSource && state.loadedSource.url) return state.loadedSource.url;
+  return '';
+}
+
+function compareAvailable(kind) {
+  if (kind === 'image') return Boolean(compareImageUrl());
+  if (kind === 'draw' || kind === 'svg') return Boolean(state.savedSvg);
+  if (kind === 'edit') return Boolean(state.editSvg || state.savedSvg);
+  return false;
+}
+
+function compareLabel(kind) {
+  return kind === 'image' ? 'Image' : kind === 'draw' ? 'Draw' : kind === 'edit' ? 'Edit' : 'SVG';
+}
+
+function compareIsActive() {
+  return Boolean(
+    state.compare.a &&
+      state.compare.b &&
+      compareAvailable(state.compare.a) &&
+      compareAvailable(state.compare.b),
+  );
+}
+
+function renderCompareVisual(kind) {
+  if (kind === 'image') {
+    const url = compareImageUrl();
+    if (!url) return null;
+    const img = document.createElement('img');
+    img.src = url;
+    img.alt = '';
+    img.decoding = 'async';
+    return img;
+  }
+  const text = kind === 'edit' ? state.editSvg || state.savedSvg : state.savedSvg;
+  if (!text) return null;
+  try {
+    const root = document.importNode(parseSvgText(text), true);
+    hardenSvgRoot(root);
+    root.removeAttribute('width');
+    root.removeAttribute('height');
+    root.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+    return root;
+  } catch {
+    return null;
+  }
+}
+
+function hideCompareOverlay() {
+  for (const el of [dom.compareLayerA, dom.compareLayerB, dom.compareSplit, dom.compareTagA, dom.compareTagB]) {
+    if (el) el.hidden = true;
+  }
+  if (dom.compareLayerA) dom.compareLayerA.replaceChildren();
+  if (dom.compareLayerB) dom.compareLayerB.replaceChildren();
+  hideHoverHighlight();
+  hideSelection();
+}
+
+function renderCompareLayers() {
+  if (!compareIsActive()) {
+    hideCompareOverlay();
+    return;
+  }
+  const a = state.compare.a;
+  const b = state.compare.b;
+  const viewA = renderCompareVisual(a);
+  const viewB = renderCompareVisual(b);
+  if (!viewA || !viewB) {
+    hideCompareOverlay();
+    return;
+  }
+  dom.compareLayerA.replaceChildren(viewA);
+  dom.compareLayerB.replaceChildren(viewB);
+  dom.compareLayerA.hidden = false;
+  dom.compareLayerB.hidden = false;
+  dom.compareSplit.hidden = false;
+  dom.compareTagA.hidden = false;
+  dom.compareTagB.hidden = false;
+  dom.compareTagA.textContent = compareLabel(a);
+  dom.compareTagB.textContent = compareLabel(b);
+  setCompareSplit(state.compare.split);
+  hideHoverHighlight();
+  hideSelection();
+}
+
+function setCompareSplit(value) {
+  const pct = Math.min(100, Math.max(0, Math.round(Number(value))));
+  state.compare.split = pct;
+  if (dom.compareLayerB) dom.compareLayerB.style.setProperty('--split', `${pct}%`);
+  if (dom.compareSplit) {
+    dom.compareSplit.style.left = `${pct}%`;
+    dom.compareSplit.setAttribute('aria-valuenow', String(pct));
+  }
+}
+
+function syncCompareUI() {
+  if (!dom.compareBtn) return;
+  const active = compareIsActive();
+  dom.compareBtn.classList.toggle('is-active', active);
+  dom.compareBtn.textContent = active
+    ? `${compareLabel(state.compare.a)} vs ${compareLabel(state.compare.b)}`
+    : 'Compare';
+  dom.compareBtn.setAttribute('aria-expanded', String(state.compare.open));
+  if (dom.compareMenu) dom.compareMenu.hidden = !state.compare.open;
+  for (const chip of dom.compareMenu ? dom.compareMenu.querySelectorAll('.compare-source') : []) {
+    const kind = chip.dataset.source;
+    if (kind === 'none') continue;
+    const available = compareAvailable(kind);
+    const picked = state.compare.a === kind || state.compare.b === kind;
+    chip.disabled = !available;
+    chip.setAttribute('aria-pressed', String(picked));
+  }
+  if (active) renderCompareLayers();
+  else hideCompareOverlay();
+}
+
+function pickCompareSource(kind) {
+  if (!compareAvailable(kind)) return;
+  const { a, b } = state.compare;
+  if (a === kind) {
+    state.compare.a = b;
+    state.compare.b = '';
+  } else if (b === kind) {
+    state.compare.b = '';
+  } else if (!a) {
+    state.compare.a = kind;
+  } else if (!b) {
+    state.compare.b = kind;
+  } else {
+    state.compare.a = state.compare.b;
+    state.compare.b = kind;
+  }
+  if (state.compare.a && state.compare.b) state.compare.open = false;
+  syncCompareUI();
+}
+
+function autoPickCompare() {
+  if (state.compare.a && state.compare.b) return;
+  const order = ['image', 'svg', 'edit', 'draw'].filter(compareAvailable);
+  state.compare.a = order[0] || '';
+  const second = order.find((kind) => kind !== state.compare.a);
+  state.compare.b = second || '';
+}
+
+function bindStageTools() {
+  dom.compareBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    state.compare.open = !state.compare.open;
+    if (state.compare.open) autoPickCompare();
+    syncCompareUI();
+  });
+  dom.compareMenu?.addEventListener('click', (event) => {
+    const chip = event.target instanceof Element ? event.target.closest('.compare-source') : null;
+    if (!chip) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (chip.dataset.source === 'none') {
+      state.compare.a = '';
+      state.compare.b = '';
+      state.compare.open = false;
+      syncCompareUI();
+      return;
+    }
+    pickCompareSource(chip.dataset.source);
+  });
+  document.addEventListener('click', (event) => {
+    if (!state.compare.open) return;
+    if (event.target instanceof Element && event.target.closest('.compare-wrap')) return;
+    state.compare.open = false;
+    syncCompareUI();
+  });
+  dom.zoomOutBtn?.addEventListener('click', () => setZoom(state.zoom - 0.25));
+  dom.zoomInBtn?.addEventListener('click', () => setZoom(state.zoom + 0.25));
+  dom.zoomFitBtn?.addEventListener('click', () => setZoom(1));
+  dom.paperWrap?.addEventListener(
+    'wheel',
+    (event) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      setZoom(state.zoom + (event.deltaY < 0 ? 0.1 : -0.1));
+    },
+    { passive: false },
+  );
+
+  dom.paper?.addEventListener('pointerdown', handleCanvasPointerDown);
+  window.addEventListener('pointermove', handleCanvasPointerMove);
+  window.addEventListener('pointerup', handleCanvasPointerUp);
+  window.addEventListener('pointercancel', handleCanvasPointerUp);
+  for (const handle of dom.editSelection
+    ? dom.editSelection.querySelectorAll('.sel-handle')
+    : []) {
+    handle.addEventListener('pointerdown', handleSelectionHandleDown);
+  }
+
+  let splitDrag = null;
+  const card = document.querySelector('.paper');
+  dom.compareSplit?.addEventListener('pointerdown', (event) => {
+    event.preventDefault();
+    splitDrag = { pointerId: event.pointerId };
+    dom.compareSplit.setPointerCapture?.(event.pointerId);
+  });
+  dom.compareSplit?.addEventListener('pointermove', (event) => {
+    if (!splitDrag) return;
+    if (!card) return;
+    const rect = card.getBoundingClientRect();
+    if (!rect.width) return;
+    setCompareSplit(((event.clientX - rect.left) / rect.width) * 100);
+  });
+  const endSplit = () => {
+    splitDrag = null;
+  };
+  dom.compareSplit?.addEventListener('pointerup', endSplit);
+  dom.compareSplit?.addEventListener('pointercancel', endSplit);
+  dom.compareSplit?.addEventListener('keydown', (event) => {
+    const delta =
+      event.key === 'ArrowLeft' ? -5 : event.key === 'ArrowRight' ? 5 : event.key === 'Home' ? -100 : event.key === 'End' ? 100 : 0;
+    if (!delta) return;
+    event.preventDefault();
+    setCompareSplit(state.compare.split + delta);
+  });
+}
 
 function codeIsPinned() {
   const el = dom.sourceScroll;
@@ -3627,11 +4291,9 @@ function startTickerAt() {
 }
 
 function resetOutputForRun() {
-  closeEditorForNavigation();
-  destroyEditor();
-  resetEditorIdentity('');
-  syncEditedMark();
-  state.editor.original = '';
+  flushEditSave();
+  clearSessionDocuments();
+  state.sourceTab = 'trace';
   state.pendingOps.length = 0;
   state.frameScheduled = false;
   state.outputResetForRun = true;
@@ -3778,9 +4440,8 @@ function handleJobHttpFailure(res) {
 
 async function startJob({ demo = false } = {}) {
   if (state.running || state.starting) return;
-  if (!(await confirmDiscardDraft())) return;
+  flushEditSave();
   stopReplay();
-  closeEditorForNavigation();
   if (state.cancelPending) {
     toast('warn', 'Waiting for the previous trace to finish cancelling. Try again in a moment.');
     return;
@@ -4176,7 +4837,11 @@ function handleDone(event) {
   state.stats.elements = artifact.elements;
   state.attempts = attempts;
   state.draftSvg = '';
-  resetEditorIdentity(state.finalSvg);
+  state.savedSvg = state.finalSvg;
+  state.editSvg = '';
+  state.editor.lastSaved = '';
+  state.editor.saveState = 'idle';
+  syncEditBadge();
 
   if (state.libraryId === '' && event.library_id) state.libraryId = String(event.library_id);
 
@@ -5478,6 +6143,13 @@ function renderLibrary() {
       viewing.textContent = 'VIEWING';
       thumb.append(viewing);
     }
+    if (item.has_edit) {
+      const edited = document.createElement('span');
+      edited.className = 'lib-edited';
+      edited.textContent = 'EDIT';
+      edited.title = 'This session has a saved edit';
+      thumb.append(edited);
+    }
 
     const meta = document.createElement('span');
     meta.className = 'lib-meta';
@@ -5628,9 +6300,8 @@ async function loadLibraryItem(item, button) {
     toast('warn', 'Cancel the current trace before restoring a session.');
     return;
   }
-  if (!(await confirmDiscardDraft())) return;
+  flushEditSave();
   stopReplay();
-  closeEditorForNavigation();
   destroyEditor();
   clearSvgReady();
   if (!item || !item.id) return;
@@ -5690,7 +6361,11 @@ async function loadLibraryItem(item, button) {
     state.jobShort = state.jobId.slice(0, 8);
     state.libraryId = id;
     state.finalSvg = hardenedText;
-    resetEditorIdentity(hardenedText);
+    state.savedSvg = hardenedText;
+    state.editSvg = '';
+    state.editor.lastSaved = '';
+    state.editor.saveState = 'idle';
+    syncEditBadge();
     state.draftSvg = '';
     state.params = item.params && typeof item.params === 'object' ? item.params : null;
     state.validated = item.valid !== false;
@@ -5713,6 +6388,26 @@ async function loadLibraryItem(item, button) {
     state.rawTraceTruncated = false;
     state.traceReady =
       item.has_trace !== false && (Boolean(state.rawTrace) || restored.tokens > 0);
+
+    if (item.has_edit) {
+      try {
+        const editResponse = await fetch(
+          `/api/library/${encodeURIComponent(id)}/edit`,
+          { cache: 'no-store' },
+        );
+        if (editResponse.ok && state.loadedSourceSeq === sourceToken) {
+          const payload = await editResponse.json();
+          if (payload && typeof payload.svg === 'string' && payload.svg) {
+            state.editSvg = payload.svg;
+            state.editor.lastSaved = payload.svg;
+            state.editor.saveState = 'saved';
+            syncEditBadge();
+          }
+        }
+      } catch {
+        /* an unreadable edit falls back to the SVG document */
+      }
+    }
 
     applyRestoredParams(item);
     swapStageRoot(root);
@@ -5866,12 +6561,9 @@ async function renameLibraryItem(item) {
 }
 
 async function startNewSession() {
-  if (!(await confirmDiscardDraft())) return;
+  flushEditSave();
   stopReplay();
-  closeEditorForNavigation();
-  destroyEditor();
-  resetEditorIdentity('');
-  syncEditedMark();
+  clearSessionDocuments();
   if (state.running || state.starting) {
     toast('warn', 'Cancel the current trace before starting a new session.');
     return;
@@ -5937,19 +6629,6 @@ async function deleteLibraryItem(item) {
 
 /** Guard the one unrecoverable editor action: leaving with a draft that was
  * never written to Sessions. */
-async function confirmDiscardDraft() {
-  const current = state.editor.instance ? state.editor.instance.getValue() : null;
-  const pendingDirty =
-    current !== null && state.editor.original !== '' && current !== state.editor.original;
-  if (!state.editor.dirty && !pendingDirty) return true;
-  return askConfirm({
-    kicker: 'Unsaved draft',
-    title: 'Discard your SVG edits?',
-    copy: 'The edited draft is not saved to Sessions. Continuing discards it; export first if you want to keep it.',
-    confirm: 'Discard draft',
-  });
-}
-
 function askConfirm({ kicker, title, copy, confirm }) {
   if (!dom.confirmDialog) return Promise.resolve(false);
   if (typeof dom.confirmDialog.showModal !== 'function') {
@@ -6310,7 +6989,7 @@ function setInspectorOpen(open, { focus = true, restoreFocus = true } = {}) {
     setLibraryOpen(false, { restoreFocus: false });
   }
   document.body.classList.toggle('inspector-open', next);
-  if (!next && wasOpen) closeEditorForNavigation({ announce: true });
+  if (!next && wasOpen) flushEditSave();
   dom.inspectorToggle.setAttribute('aria-expanded', String(next));
   syncDrawerA11y();
   updateScrim();
@@ -6348,7 +7027,7 @@ function setRailOpen(open, { focus = true, restoreFocus = true } = {}) {
 function closeDrawers() {
   const inspectorWasOpen = document.body.classList.contains('inspector-open');
   const railWasOpen = document.body.classList.contains('rail-open');
-  if (inspectorWasOpen) closeEditorForNavigation({ announce: true });
+  if (inspectorWasOpen) flushEditSave();
   document.body.classList.remove('inspector-open', 'rail-open');
   dom.inspectorToggle.setAttribute('aria-expanded', 'false');
   dom.railToggle.setAttribute('aria-expanded', 'false');
@@ -6448,13 +7127,6 @@ function bindEvents() {
   if (dom.stageCancelBtn) {
     dom.stageCancelBtn.addEventListener('click', cancelJob);
   }
-  if (dom.traceJumpBtn) {
-    dom.traceJumpBtn.addEventListener('click', (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      dom.sourceScroll.scrollTop = dom.sourceScroll.scrollHeight;
-    });
-  }
   for (const control of [dom.tempRange, dom.maxTokens, dom.customTokens, dom.seed]) {
     if (!control) continue;
     control.addEventListener('input', clearGenerationNote);
@@ -6502,18 +7174,18 @@ function bindEvents() {
   }
 
   dom.downloadSvgBtn.addEventListener('click', () => {
-    flushEditorDraft();
+    flushEditSave();
     downloadSvg();
   });
   dom.downloadPngBtn.addEventListener('click', () => {
-    flushEditorDraft();
+    flushEditSave();
     downloadPng();
   });
   if (dom.cropMargins) {
     dom.cropMargins.addEventListener('change', persistCropPreference);
   }
   dom.copyBtn.addEventListener('click', () => {
-    flushEditorDraft();
+    flushEditSave();
     const sourceText = state.finalSvg || state.draftSvg;
     if (!sourceText) {
       toast('warn', 'Nothing to copy yet. Finish a trace first.');
@@ -6531,16 +7203,18 @@ function bindEvents() {
   dom.svgTab.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
-    setSourceTab('svg');
+    setSourceTab('svg', { reveal: true });
   });
   dom.traceTab.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
-    setSourceTab('trace');
+    setSourceTab('trace', { reveal: true });
   });
   dom.sourceTabs.addEventListener('keydown', (event) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-    const tabs = [dom.traceTab, dom.svgTab].filter((tab) => !tab.hidden && !tab.disabled);
+    const tabs = [dom.traceTab, dom.svgTab, dom.editTab].filter(
+      (tab) => tab && !tab.hidden && !tab.disabled,
+    );
     if (!tabs.length) return;
     event.preventDefault();
     event.stopPropagation();
@@ -6551,28 +7225,36 @@ function bindEvents() {
     else if (event.key === 'ArrowLeft') next = index < 0 ? last : (index - 1 + tabs.length) % tabs.length;
     else if (event.key === 'Home') next = 0;
     else if (event.key === 'End') next = last;
-    setSourceTab(tabs[next] === dom.traceTab ? 'trace' : 'svg', { focus: true });
+    setSourceTab(
+      tabs[next] === dom.traceTab ? 'trace' : tabs[next] === dom.editTab ? 'edit' : 'svg',
+      { focus: true, reveal: true },
+    );
   });
   dom.copySourceBtn.addEventListener('click', (event) => {
-    flushEditorDraft();
+    flushEditSave();
     event.preventDefault();
     event.stopPropagation();
-    copyText(state.finalSvg, 'SVG source copied to clipboard.');
+    copyText(currentSourceText(), 'Code copied to clipboard.');
   });
-  dom.editSvgBtn?.addEventListener('click', (event) => {
+  dom.editTab.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
-    enterEditMode();
+    setSourceTab('edit', { reveal: true });
   });
-  dom.editorRevertBtn?.addEventListener('click', (event) => {
+  dom.editorUndoBtn?.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
-    revertEditing();
+    editorUndo();
   });
-  dom.editorDoneBtn?.addEventListener('click', (event) => {
+  dom.editorRedoBtn?.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
-    doneEditing();
+    editorRedo();
+  });
+  dom.editorResetBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    resetEdit();
   });
   dom.editorJumpBtn?.addEventListener('click', (event) => {
     event.preventDefault();
@@ -6583,7 +7265,7 @@ function bindEvents() {
   const syncEditorLayout = () => {
     if (!state.editor.mounted) return;
     updateEditorStatus();
-    if (state.editor.editing) {
+    if (state.sourceTab === 'edit') {
       window.requestAnimationFrame(() => {
         try {
           dom.editorStatus?.scrollIntoView({ block: 'nearest' });
@@ -6623,28 +7305,6 @@ function bindEvents() {
           dom.sourceScroll.scrollTop = dom.sourceScroll.scrollHeight;
         }
       }, 0);
-    }
-  });
-
-  document.addEventListener('keydown', (event) => {
-    if (!state.editor.editing) return;
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      doneEditing();
-      return;
-    }
-    if (!(event.metaKey || event.ctrlKey)) return;
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      doneEditing();
-      return;
-    }
-    if (event.key.toLowerCase() === 's') {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      toast('info', 'Saving isn’t available yet — use Done, then export.');
     }
   });
 
@@ -6742,12 +7402,11 @@ function bindEvents() {
   document.addEventListener('keydown', (event) => {
     if (dom.confirmDialog && dom.confirmDialog.open) return;
     if (state.models.open || (dom.modelsDialog && dom.modelsDialog.open)) return;
-    // The SVG editor owns Escape and Mod-Enter while it is open; Mod-Enter is
-    // "Done" there, not "start another trace". Check the target too: the CM
-    // keymap may have already left edit mode before this listener runs.
-    if (state.editor.editing) return;
-    if (event.target instanceof Element && event.target.closest('.cm-editor')) return;
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      const inEditor =
+        state.sourceTab === 'edit' ||
+        (event.target instanceof Element && event.target.closest('.cm-editor'));
+      if (inEditor) return;
       event.preventDefault();
       if (canTrace()) startJob();
       return;
@@ -6826,6 +7485,9 @@ function init() {
     );
   }
   bindEvents();
+  bindStageTools();
+  initLayoutToggles();
+  syncCompareUI();
   syncDrawerA11y();
   setTemperatureFill();
   restoreTokenBudget();
