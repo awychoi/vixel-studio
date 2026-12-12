@@ -42,15 +42,26 @@ Set `VIXEL_PORT`, `VIXEL_MODEL_DIR`, or `VIXEL_LIBRARY_DIR` to move the port, ch
 
 ## Use it
 
-Drop an image on the canvas, paste it, or use **Choose** in the Setup tab. Pick a temperature, set a token budget, optionally name the run in the inline title, then trace. Paths appear while the model writes. Finished runs are validated and saved to **Sessions** under `library/`, with SVG and PNG downloads. One header pill owns run state and elapsed time. Live tokens, speed, and elements stay in a strip above the inspector tabs.
+Drop, paste, or pick an image in Setup. Set temperature, token budget, and an optional title (seed is under Advanced), then hit Trace. Paths draw live on the canvas while the header tracks run state and elapsed time, and the inspector strip shows live tokens, speed, and element count.
 
-Source image, the repaired SVG, the raw token trace, and the run stats are stored per session, retrievable anytime. In **Sessions**, choose **Select**, pick the runs to include or exclude, then **Delete** to remove them in one go.
+### Sessions
+Finished runs are validated and saved under `library/` with the source image, repaired SVG, raw token trace, and run stats. In Sessions, click Select to bulk-delete runs.
 
-The right inspector is the only sidebar. **Setup** holds the compact source picker and generation controls. **Code** opens two source views. **Draw** is the raw token feed, marked with a pulsing dot while tokens arrive; its play control replays a saved session on the canvas at 1×, 2× or 4× without invoking the model. **SVG** is the cleaned, validated document saved in the session. **Edit** is an editable copy of that document, saved into the session as `edit.svg`; the canvas follows the active tab, so switching tabs shows the raw, saved, and edited versions of the same drawing. **Metrics** holds TTFT, total time, characters, attempts, the phase timeline, and warnings.
+### Inspector
+- Setup holds the source picker and generation controls.
+- Draw streams raw tokens and replays saved runs at 1×, 2×, or 4× without rerunning the model.
+- SVG shows the cleaned, validated output in a local CodeMirror XML editor.
+- Edit saves changes to `edit.svg` with live previews, Undo/Redo/Reset, and safe fallback if a draft is invalid. Switching between Draw, SVG, and Edit updates the canvas.
+- Layers lets you delete, reorder, or resize top-level layers. Hovering a code line outlines the element on the canvas, and hovering the canvas highlights its source line.
+- Metrics tracks TTFT, total time, characters, attempts, phase timeline, and warnings.
 
-**SVG** and **Edit** open in a local code editor (CodeMirror, XML highlighting, line numbers). **Edit** previews each valid, sanitized change after a 250 ms debounce, then writes the edit into the session; **Undo**, **Redo**, and **Reset** (remove the saved edit) sit in the editor bar. The **Layers** panel lists the top-level layers. Select one to delete it, send it back or forward, or drag any edge or corner handle on the canvas to resize it. Hovering a line outlines the element it draws, and hovering the canvas highlights its source line. An invalid draft never paints: the canvas keeps the last valid document and says so. Copy and Download export the active tab's document.
-
-The canvas footer has a **SVG / Split / Source** segmented control. **Split** compares the source with the current output on a centered draggable handle. The **Pair** menu still lets you choose any two of **Image**, **Draw**, **SVG**, and **Edit**. **Crop** trims empty margins so the canvas fits the drawing. Exports use the measured frame. **↓ SVG** is the primary export alongside **↓ PNG** and **Copy**. The footer zooms from 25% to 400% (⌘/Ctrl-scroll also works). In **Edit**, click an element and drag to move it, or drag an edge or corner handle to resize it; the transform is written back to the code and can be undone. The inspector folds from the topbar toggle, and the layout is remembered. **Seed** lives under **Advanced** so the source and core generation controls stay in view.
+### Canvas and exports
+- Switch between SVG, Split (draggable comparison handle), and Source.
+- Crop trims empty margins on the canvas and in exports.
+- Zoom from 25% to 400% in the footer or with ⌘/Ctrl-scroll.
+- In Edit mode, drag elements on the canvas to move or resize them; transforms write straight back to the code and can be undone.
+- Export the active tab with ↓ SVG, ↓ PNG, or Copy.
+- Collapse the inspector from the topbar; the app remembers your layout.
 
 ## Troubleshooting
 
