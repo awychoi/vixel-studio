@@ -16,9 +16,6 @@
 
 <header class="topbar">
   <div class="top-left">
-    <button type="button" class="icon-btn panel-toggle" id="railCollapseBtn" aria-label="Hide setup" title="Hide setup" aria-pressed="false" aria-controls="rail">
-      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2.4" y="3" width="11.2" height="10" rx="1.3"></rect><path d="M6 3v10" stroke-linecap="round"></path></svg>
-    </button>
     <div class="brand">
       <img class="brand-lockup" src="/static/assets/vixel-studio-lockup.svg" width="240" height="64" alt="Vixel Studio">
       <img class="brand-icon" src="/static/assets/vixel-studio-icon.svg" width="56" height="56" alt="Vixel Studio">
@@ -62,125 +59,6 @@
 </header>
 
 <main class="workspace">
-  <aside class="rail" id="rail" aria-label="Trace setup">
-    <div class="rail-mobile-head">
-      <span class="eyebrow">Trace setup</span>
-      <button type="button" class="icon-btn" id="closeRail" aria-label="Close trace setup">
-        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
-      </button>
-    </div>
-    <div class="rail-scroll">
-      <section class="rail-section">
-        <div class="section-heading">
-          <span class="eyebrow">Source image</span>
-          <span class="micro" id="imageHint">Ready</span>
-        </div>
-        <div class="drop-shell">
-          <button type="button" class="dropzone" id="dropzone" aria-label="Choose an image to trace" aria-describedby="previewError">
-            <span class="dz-face dz-idle">
-              <span class="dz-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
-                  <circle cx="8.5" cy="9.5" r="1.6"></circle>
-                  <path d="m4.5 17 4.6-4.6 3.3 3.2 2.7-2.4 4.4 3.8"></path>
-                </svg>
-              </span>
-              <span class="dz-copy">
-                <span class="dz-title">Drop an image</span>
-                <span class="dz-formats">PNG · JPG · HEIC · AVIF · WEBP</span>
-                <span class="dz-hint">or click to browse · paste anywhere</span>
-              </span>
-            </span>
-            <span class="dz-face dz-preview" hidden>
-              <span class="dz-thumb-wrap"><img id="previewImg" class="dz-thumb" alt="Selected source image"></span>
-              <span class="dz-meta">
-                <span class="dz-filename" id="fileName">image.png</span>
-                <span class="dz-dims" id="fileMeta">—</span>
-                <span class="dz-replace">Click to replace</span>
-              </span>
-            </span>
-          </button>
-          <button type="button" class="file-clear" id="clearFile" aria-label="Remove selected image" hidden>
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7" stroke-linecap="round"></path></svg>
-          </button>
-          <input type="file" id="fileInput" accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff,.heic,.heif,.avif" hidden>
-        </div>
-        <div class="image-error" id="previewError" role="alert" hidden></div>
-        <p class="rail-note subtle" id="imageNote">2048² model input · EXIF handled locally</p>
-        <p class="rail-note subtle" id="sourceFitNote" hidden>Letterboxed to 2048².</p>
-        <p class="rail-alpha" id="alphaNote" hidden>Transparent areas are flattened onto white before tracing.</p>
-                <div class="rail-notice" id="railNotice" role="status" aria-live="polite" hidden></div>
-      </section>
-
-      <section class="rail-section">
-        <div class="section-heading">
-          <span class="eyebrow">Generation</span>
-          <span class="micro">local</span>
-        </div>
-
-        <div class="control">
-          <div class="control-label">
-            <label for="tempRange">Temperature</label>
-            <output class="control-value" id="tempOut" for="tempRange">0.20</output>
-          </div>
-          <input type="range" id="tempRange" min="0" max="1" step="0.05" value="0.2" aria-describedby="tempHint">
-          <p class="hint" id="tempHint" hidden></p>
-        </div>
-
-        <div class="control">
-          <div class="control-label">
-            <label for="maxTokens">Max tokens</label>
-          </div>
-          <div class="select-shell">
-            <select id="maxTokens" aria-describedby="maxTokensHint">
-              <option value="1000">1,000</option>
-              <option value="1500">1,500</option>
-              <option value="2000">2,000</option>
-              <option value="2500">2,500</option>
-              <option value="4000">4,000</option>
-              <option value="6000">6,000</option>
-              <option value="8000">8,000</option>
-              <option value="12000">12,000</option>
-              <option value="20000" selected>20,000</option>
-              <option value="30000">30,000</option>
-              <option value="custom">Custom…</option>
-            </select>
-            <svg viewBox="0 0 12 8" width="10" height="7" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
-          </div>
-          <input type="number" id="customTokens" class="text-input token-input" inputmode="numeric" min="256" max="30000" step="1" placeholder="256–30000" aria-label="Custom max tokens (256 to 30000)" aria-describedby="maxTokensHint" hidden>
-          <p class="hint sr-only" id="maxTokensHint">Cap on generated tokens; shorter outputs may still be valid.</p>
-        </div>
-
-        <p class="hint generation-note" id="generationNote" hidden></p>
-
-        <details class="advanced" id="advancedSettings">
-          <summary class="advanced-summary">
-            <span>Advanced</span>
-            <svg viewBox="0 0 12 8" width="9" height="6" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
-          </summary>
-          <div class="advanced-body">
-            <div class="control">
-              <div class="control-label">
-                <label for="seed">Seed</label>
-                <span class="optional">optional</span>
-              </div>
-              <input type="number" id="seed" class="text-input" inputmode="numeric" min="0" step="1" placeholder="random each run" autocomplete="off">
-            </div>
-            <p class="rail-note subtle">Input is letterboxed to the 2048² model canvas.</p>
-          </div>
-        </details>
-      </section>
-    </div>
-
-    <div class="rail-actions">
-      <p class="gate-notice" id="gateNotice" role="status" aria-live="polite" hidden>Converting a model — tracing resumes after</p>
-      <button type="button" class="btn btn-primary trace-cta" id="traceBtn" disabled>
-        <span id="traceLabel">Trace image</span>
-        <kbd class="btn-kbd" id="traceKbd">⌘↵</kbd>
-      </button>
-    </div>
-  </aside>
-
   <section class="center" aria-label="Live canvas">
     <h1 class="sr-only">Vixel Studio live SVG trace canvas</h1>
     <div class="stage" id="stage" role="region" aria-label="Live canvas" tabindex="-1" aria-busy="false">
@@ -259,7 +137,18 @@
             <span class="crop-frame"><span class="crop-label">EXPORT FRAME</span></span>
           </div>
 
+          <div class="canvas-drop" id="canvasDrop" hidden aria-hidden="true">
+            <span class="canvas-drop-icon">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5"></path><path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"></path></svg>
+            </span>
+            <span>Drop image to trace</span>
+          </div>
+
           <div class="edit-selection" id="editSelection" hidden aria-hidden="true">
+            <span class="sel-handle" data-handle="n"></span>
+            <span class="sel-handle" data-handle="e"></span>
+            <span class="sel-handle" data-handle="s"></span>
+            <span class="sel-handle" data-handle="w"></span>
             <span class="sel-handle" data-handle="nw"></span>
             <span class="sel-handle" data-handle="ne"></span>
             <span class="sel-handle" data-handle="sw"></span>
@@ -308,8 +197,8 @@
           <span>Cancel</span>
         </button>
         <div class="export-group">
-          <label class="crop-toggle" title="Trim the empty margins when exporting">
-            <input type="checkbox" id="cropMargins" aria-label="Crop empty margins when exporting" checked>
+          <label class="crop-toggle" title="Trim empty margins on the canvas and exports">
+            <input type="checkbox" id="cropMargins" aria-label="Crop empty margins on the canvas and exports" checked>
             <span class="crop-toggle-face">
               <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><path d="M4.5 2.5v9h9M2.5 4.5h9v9" stroke-linecap="round" stroke-linejoin="round"></path></svg>
               <span>Crop</span>
@@ -329,9 +218,8 @@
           </button>
         </div>
         <span class="foot-sep" aria-hidden="true"></span>
-        <button type="button" class="btn btn-tool only-mobile" id="railToggle" aria-expanded="false" aria-controls="rail" aria-label="Image setup">Image</button>
-        <button type="button" class="btn btn-tool only-narrow" id="inspectorToggle" aria-expanded="false" aria-controls="inspector" aria-label="Inspector">
-          Inspector
+        <button type="button" class="btn btn-tool only-narrow" id="inspectorToggle" aria-expanded="false" aria-controls="inspector" aria-label="Setup and inspector">
+          Setup
           <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><path d="M3 5h10M3 8h10M3 11h10" stroke-linecap="round"></path></svg>
         </button>
       </div>
@@ -341,7 +229,8 @@
   <aside class="inspector" id="inspector" aria-label="Inspector">
     <div class="inspector-head">
       <div class="inspector-tabs" id="inspectorTabs" role="tablist" aria-label="Inspector view">
-        <button type="button" class="inspector-tab is-active" id="codeTab" role="tab" aria-selected="true" aria-controls="inspectorBody" tabindex="0">Code</button>
+        <button type="button" class="inspector-tab is-active" id="setupTab" role="tab" aria-selected="true" aria-controls="inspectorBody" tabindex="0">Setup</button>
+        <button type="button" class="inspector-tab" id="codeTab" role="tab" aria-selected="false" aria-controls="inspectorBody" tabindex="-1">Code</button>
         <button type="button" class="inspector-tab" id="editTab" role="tab" aria-selected="false" aria-controls="inspectorBody" tabindex="-1" title="Edit — changes save to the session">
           <span>Edit</span>
           <span class="edited-dot" id="editedDot" aria-hidden="true" hidden></span>
@@ -373,8 +262,93 @@
       </div>
     </div>
 
-    <div class="inspector-body" id="inspectorBody" role="tabpanel" aria-labelledby="codeTab">
-      <div class="source-panel" id="sourcePanel">
+    <div class="inspector-body" id="inspectorBody" role="tabpanel" aria-labelledby="setupTab">
+      <div class="setup-panel" id="setupPanel">
+        <div class="setup-scroll">
+          <section class="setup-section">
+            <div class="section-row">
+              <h2 class="inspect-heading">Source</h2>
+              <span class="inspect-meta" id="imageHint">None</span>
+            </div>
+            <div class="source-picker">
+              <span class="source-thumb" id="sourceThumb" aria-hidden="true">
+                <img id="previewImg" alt="" decoding="async">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"></rect><circle cx="8.5" cy="9.5" r="1.6"></circle><path d="m4.5 17 4.6-4.6 3.3 3.2 2.7-2.4 4.4 3.8"></path></svg>
+              </span>
+              <span class="source-text">
+                <span class="source-name" id="fileName">No image selected</span>
+                <span class="source-meta" id="fileMeta">PNG · JPG · HEIC · AVIF · WEBP</span>
+              </span>
+              <button type="button" class="icon-btn source-clear" id="clearFile" aria-label="Remove selected image" title="Remove selected image" hidden>
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7" stroke-linecap="round"></path></svg>
+              </button>
+              <button type="button" class="btn btn-tool source-choose" id="chooseFileBtn">Choose</button>
+              <input type="file" id="fileInput" accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff,.heic,.heif,.avif" hidden>
+            </div>
+            <p class="setup-hint" id="setupDropHint">Drop an image on the canvas, or paste anywhere.</p>
+            <div class="image-error" id="previewError" role="alert" hidden></div>
+            <p class="rail-alpha" id="alphaNote" hidden>Transparent areas are flattened onto white before tracing.</p>
+            <div class="rail-notice" id="railNotice" role="status" aria-live="polite" hidden></div>
+          </section>
+
+          <section class="setup-section">
+            <div class="section-row">
+              <h2 class="inspect-heading">Generation</h2>
+              <span class="micro">local</span>
+            </div>
+            <div class="control">
+              <div class="control-label">
+                <label for="tempRange">Temperature</label>
+                <output class="control-value" id="tempOut" for="tempRange">0.20</output>
+              </div>
+              <input type="range" id="tempRange" min="0" max="1" step="0.05" value="0.2" aria-describedby="tempHint">
+              <p class="hint" id="tempHint" hidden></p>
+            </div>
+            <div class="control">
+              <div class="control-label">
+                <label for="maxTokens">Max tokens</label>
+              </div>
+              <div class="select-shell">
+                <select id="maxTokens" aria-describedby="maxTokensHint">
+                  <option value="1000">1,000</option>
+                  <option value="1500">1,500</option>
+                  <option value="2000">2,000</option>
+                  <option value="2500">2,500</option>
+                  <option value="4000">4,000</option>
+                  <option value="6000">6,000</option>
+                  <option value="8000">8,000</option>
+                  <option value="12000">12,000</option>
+                  <option value="20000" selected>20,000</option>
+                  <option value="30000">30,000</option>
+                  <option value="custom">Custom…</option>
+                </select>
+                <svg viewBox="0 0 12 8" width="10" height="7" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+              </div>
+              <input type="number" id="customTokens" class="text-input token-input" inputmode="numeric" min="256" max="30000" step="1" placeholder="256–30000" aria-label="Custom max tokens (256 to 30000)" aria-describedby="maxTokensHint" hidden>
+              <p class="hint sr-only" id="maxTokensHint">Cap on generated tokens; shorter outputs may still be valid.</p>
+            </div>
+            <p class="hint generation-note" id="generationNote" hidden></p>
+            <details class="advanced" id="advancedSettings">
+              <summary class="advanced-summary">
+                <span>Advanced</span>
+                <svg viewBox="0 0 12 8" width="9" height="6" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+              </summary>
+              <div class="advanced-body">
+                <div class="control">
+                  <div class="control-label">
+                    <label for="seed">Seed</label>
+                    <span class="optional">optional</span>
+                  </div>
+                  <input type="number" id="seed" class="text-input" inputmode="numeric" min="0" step="1" placeholder="random each run" autocomplete="off">
+                </div>
+                <p class="rail-note subtle">Input is letterboxed to the 2048² model canvas.</p>
+              </div>
+            </details>
+          </section>
+        </div>
+      </div>
+
+      <div class="source-panel" id="sourcePanel" hidden>
         <div class="source-toolbar" id="sourceToolbar">
           <div class="source-tabs" id="sourceTabs" role="tablist" aria-label="Code view">
             <button type="button" class="source-tab" id="traceTab" role="tab" title="Draw — raw model output" aria-selected="false" aria-controls="sourcePane" tabindex="-1" hidden>
@@ -403,6 +377,10 @@
             </div>
           </div>
           <div class="source-actions" id="sourceActions">
+            <button type="button" class="btn btn-tool layers-toggle" id="layersToggleBtn" aria-pressed="true" aria-controls="layersPanel" title="Show layers" hidden>
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><path d="m8 2.2 5.2 2.8L8 7.8 2.8 5 8 2.2Z" stroke-linejoin="round"></path><path d="m2.8 8 5.2 2.8L13.2 8M2.8 10.9 8 13.7l5.2-2.8" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+              <span>Layers</span>
+            </button>
             <button type="button" class="icon-btn copy-source" id="copySourceBtn" aria-label="Copy code" title="Copy code" disabled>
               <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"></rect><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke-linecap="round"></path></svg>
             </button>
@@ -436,6 +414,23 @@
               </span>
             </div>
           </div>
+          <aside class="layers-panel" id="layersPanel" aria-label="Layers" hidden>
+            <div class="layers-head">
+              <span class="layers-title">Layers</span>
+              <span class="layers-count" id="layerCount">0</span>
+            </div>
+            <div class="layer-actions" role="group" aria-label="Layer order and delete">
+              <button type="button" class="layer-action" id="layerBackBtn" aria-label="Send to back" title="Send to back" disabled>⇊</button>
+              <button type="button" class="layer-action" id="layerBackwardBtn" aria-label="Send backward" title="Send backward" disabled>↓</button>
+              <button type="button" class="layer-action" id="layerForwardBtn" aria-label="Bring forward" title="Bring forward" disabled>↑</button>
+              <button type="button" class="layer-action" id="layerFrontBtn" aria-label="Bring to front" title="Bring to front" disabled>⇈</button>
+              <button type="button" class="layer-action layer-delete" id="layerDeleteBtn" aria-label="Delete selection" title="Delete selection" disabled>
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><path d="M3.2 4.6h9.6M6 2.8h4M4.5 4.6l.5 8.1h6l.5-8.1M6.7 7v3.5M9.3 7v3.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+              </button>
+            </div>
+            <p class="layers-empty" id="layersEmpty">No visible layers</p>
+            <ul class="layer-list" id="layerList"></ul>
+          </aside>
         </div>
         <p class="sr-only" id="sourceEditHelp">SVG source. Edits save to this session.</p>
       </div>
@@ -512,6 +507,13 @@
         </div>
       </div>
     </div>
+    <div class="inspector-actions">
+      <p class="gate-notice" id="gateNotice" role="status" aria-live="polite" hidden>Converting a model, tracing resumes after</p>
+      <button type="button" class="btn btn-primary trace-cta" id="traceBtn" disabled>
+        <span id="traceLabel">Trace image</span>
+        <kbd class="btn-kbd" id="traceKbd">⌘↵</kbd>
+      </button>
+    </div>
   </aside>
 </main>
 
@@ -529,6 +531,14 @@
       <button type="button" class="btn btn-tool" id="refreshLibraryBtn">
         <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.8v3.4h-3.4" stroke-linecap="round" stroke-linejoin="round"></path></svg>
         Refresh
+      </button>
+      <button type="button" class="btn btn-tool bulk-delete" id="bulkDeleteBtn" aria-label="Delete selected sessions" hidden>
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3.5 4.5h9M6.5 4.5V3h3v1.5M5 4.5l.5 8h5l.5-8" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+        <span id="bulkDeleteLabel">Delete</span>
+      </button>
+      <button type="button" class="btn btn-tool" id="selectModeBtn" aria-pressed="false" title="Select sessions for bulk deletion">
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="2"></rect><path d="m5.2 8.1 1.9 1.9 3.7-4.1" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+        <span id="selectModeLabel">Select</span>
       </button>
       <button type="button" class="icon-btn" id="closeLibrary" aria-label="Close sessions">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke-linecap="round"></path></svg>

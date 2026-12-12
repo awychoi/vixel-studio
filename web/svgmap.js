@@ -181,6 +181,7 @@ export function buildSvgMap(root, source) {
         if (stack[k].name.toLowerCase() !== name) continue;
         const record = stack.splice(k, 1)[0];
         record.end = tag.line;
+        record.sourceEnd = tag.endOffset;
         if (!endLineNodes.has(tag.line)) endLineNodes.set(tag.line, record.el);
         break;
       }
@@ -192,10 +193,15 @@ export function buildSvgMap(root, source) {
     const record = {
       el,
       name: tag.name,
+      kind: tag.kind,
+      depth: stack.length,
+      parent: stack.length ? stack[stack.length - 1] : null,
       start: tag.line,
       end: tag.line,
       startOffset: tag.startOffset,
       endOffset: tag.endOffset,
+      sourceStart: tag.startOffset,
+      sourceEnd: tag.endOffset,
     };
     ranges.push(record);
     if (!lineNodes.has(tag.line)) lineNodes.set(tag.line, el);

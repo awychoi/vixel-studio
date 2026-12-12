@@ -3,7 +3,7 @@ treatment: hero
 order: 10
 kicker: Local · Apple MLX · SVG
 banner: docs/assets/studio.jpg
-banner_alt: Vixel Studio after tracing a sunset illustration, with the source image, generation controls, the split source/SVG canvas, one COMPLETE status pill, live telemetry, and the Code / Edit / Metrics inspector with its full-height code editor.
+banner_alt: Vixel Studio with a cropped canvas, one right inspector, and the Edit layers panel with resize handles.
 logo: docs/assets/vixel-studio-lockup.svg
 logo_light: docs/assets/vixel-studio-lockup-dark.svg
 link:
@@ -12,6 +12,6 @@ link:
 
 ## What it is
 
-Vixel Studio is a local Apple Silicon GUI for Unlimited-SVG. It includes a model picker, model converter, a session manager with rerun and replay, SVG editor, and live SVG streaming.
+Vixel Studio turns images into vector graphics locally on Apple Silicon. Drop in an image, hit Trace, and watch it draw the SVG live at over 100 tokens/sec on an M1 Max.
 
-Drop in an image and hit Trace to watch it convert to SVG bit by bit as the model draws. Runs at over 100 tokens/sec on an M1 Max.
+Built as a native GUI for the open-weight Unlimited-SVG model, it ships with a model picker and converter (so it can run on MLX), session replay and reruns, and a built-in SVG editor with layer reordering.

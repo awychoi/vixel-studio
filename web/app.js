@@ -130,17 +130,16 @@ const dom = {
   libraryCount: byId('libraryCount'),
   announcer: byId('announcer'),
 
-  rail: byId('rail'),
   railNotice: byId('railNotice'),
-  dropzone: byId('dropzone'),
   fileInput: byId('fileInput'),
+  chooseFileBtn: byId('chooseFileBtn'),
   previewImg: byId('previewImg'),
+  sourceThumb: byId('sourceThumb'),
   fileName: byId('fileName'),
   fileMeta: byId('fileMeta'),
   clearFile: byId('clearFile'),
+  setupDropHint: byId('setupDropHint'),
   imageHint: byId('imageHint'),
-  imageNote: byId('imageNote'),
-  sourceFitNote: byId('sourceFitNote'),
   previewError: byId('previewError'),
   alphaNote: byId('alphaNote'),
   tempRange: byId('tempRange'),
@@ -189,6 +188,7 @@ const dom = {
   emptyDemoBtn: byId('emptyDemoBtn'),
   emptyModelsBtn: byId('emptyModelsBtn'),
   progressBar: byId('progressBar'),
+  canvasDrop: byId('canvasDrop'),
   canvasDot: byId('canvasDot'),
   canvasMeta: byId('canvasMeta'),
   truncationBadge: byId('truncationBadge'),
@@ -207,12 +207,10 @@ const dom = {
   downloadSvgBtn: byId('downloadSvgBtn'),
   downloadPngBtn: byId('downloadPngBtn'),
   copyBtn: byId('copyBtn'),
-  railToggle: byId('railToggle'),
   inspectorToggle: byId('inspectorToggle'),
 
   inspector: byId('inspector'),
   closeInspector: byId('closeInspector'),
-  closeRail: byId('closeRail'),
 
   statTtft: byId('statTtft'),
   statTotal: byId('statTotal'),
@@ -232,11 +230,22 @@ const dom = {
   sourceScroll: byId('sourceScroll'),
   codePane: byId('codePane'),
   sourceTabs: byId('sourceTabs'),
+  setupTab: byId('setupTab'),
+  setupPanel: byId('setupPanel'),
   svgTab: byId('svgTab'),
   traceTab: byId('traceTab'),
   copySourceBtn: byId('copySourceBtn'),
+  layersToggleBtn: byId('layersToggleBtn'),
+  layersPanel: byId('layersPanel'),
+  layerCount: byId('layerCount'),
+  layersEmpty: byId('layersEmpty'),
+  layerList: byId('layerList'),
+  layerFrontBtn: byId('layerFrontBtn'),
+  layerForwardBtn: byId('layerForwardBtn'),
+  layerBackwardBtn: byId('layerBackwardBtn'),
+  layerBackBtn: byId('layerBackBtn'),
+  layerDeleteBtn: byId('layerDeleteBtn'),
   canvasSource: byId('canvasSource'),
-  railCollapseBtn: byId('railCollapseBtn'),
   inspectorCollapseBtn: byId('inspectorCollapseBtn'),
   paperWrap: document.querySelector('.paper-wrap'),
   viewSvgBtn: byId('viewSvgBtn'),
@@ -288,6 +297,7 @@ const dom = {
   editSelection: byId('editSelection'),
 
   library: byId('library'),
+  libraryTitle: byId('libraryTitle'),
   librarySub: byId('librarySub'),
   refreshLibraryBtn: byId('refreshLibraryBtn'),
   newSessionBtn: byId('newSessionBtn'),
@@ -298,6 +308,10 @@ const dom = {
   closeLibrary: byId('closeLibrary'),
   libraryEmpty: byId('libraryEmpty'),
   libraryList: byId('libraryList'),
+  selectModeBtn: byId('selectModeBtn'),
+  selectModeLabel: byId('selectModeLabel'),
+  bulkDeleteBtn: byId('bulkDeleteBtn'),
+  bulkDeleteLabel: byId('bulkDeleteLabel'),
 
   scrim: byId('scrim'),
   toasts: byId('toasts'),
@@ -308,9 +322,6 @@ const dom = {
   confirmDelete: byId('confirmDelete'),
 };
 
-const dzIdle = dom.dropzone.querySelector('.dz-idle');
-const dzPreview = dom.dropzone.querySelector('.dz-preview');
-const dzReplace = dom.dropzone.querySelector('.dz-replace');
 const timelineRows = Array.from(dom.timeline.querySelectorAll('.tl-row'));
 const timelineByPhase = new Map(
   timelineRows.map((row) => [row.getAttribute('data-phase'), row]),
@@ -395,7 +406,7 @@ const state = {
   attempts: 1,
   sourceTab: 'svg', // 'svg' | 'trace' | 'edit'
   lastCodeTab: 'svg',
-  inspectorTab: 'code', // 'code' | 'edit' | 'metrics'
+  inspectorTab: 'setup', // 'setup' | 'code' | 'edit' | 'metrics'
   rawTrace: '',
   rawTraceId: '',
   rawTraceTruncated: false,
@@ -448,6 +459,7 @@ const state = {
     sanitizedMessage: '',
     cursor: { line: 1, column: 1 },
     selection: null,
+    layersOpen: true,
   },
   libraryId: '',
   libraryCount: 0,
@@ -455,6 +467,9 @@ const state = {
   stats: { tokens: 0, tps: 0, bytes: 0, ttft: null, elements: 0 },
   library: [],
   libraryOpen: false,
+  librarySelecting: false,
+  librarySelection: new Set(),
+  libraryDeleting: false,
   demoGateAnnounced: false,
   libraryLoading: false,
   healthInFlight: false,
@@ -466,6 +481,8 @@ const state = {
   titleSnapshot: '',
   cropPreviewFrame: 0,
   cropPreviewKey: '',
+  canvasCrop: null,
+  canvasCropKey: '',
   models: {
     open: false,
     loading: false,
@@ -717,25 +734,74 @@ function scheduleCropPreview() {
   });
 }
 
+function applyCanvasCrop(crop) {
+  if (!dom.paper || !dom.liveSvg || !crop) return false;
+  const width = Number(crop.width);
+  const height = Number(crop.height);
+  if (!(width > 0) || !(height > 0)) return false;
+  state.canvasCrop = { x: crop.x, y: crop.y, width, height };
+  document.body.classList.add('canvas-cropped');
+  dom.paper.style.setProperty('--paper-aspect', String(width / height));
+  dom.liveSvg.setAttribute('viewBox', formatCropViewBox(crop));
+  updateSelectionOverlay();
+  return true;
+}
+
+function clearCanvasCrop() {
+  if (!state.canvasCrop) return false;
+  state.canvasCrop = null;
+  state.canvasCropKey = '';
+  document.body.classList.remove('canvas-cropped');
+  if (dom.paper) dom.paper.style.removeProperty('--paper-aspect');
+  if (dom.liveSvg) {
+    if (state.viewBox) dom.liveSvg.setAttribute('viewBox', state.viewBox);
+    else dom.liveSvg.removeAttribute('viewBox');
+  }
+  updateSelectionOverlay();
+  return true;
+}
+
 function syncCropPreview() {
   const overlay = dom.cropOverlay;
   if (!overlay) return;
+  const cropOn = Boolean(dom.cropMargins && dom.cropMargins.checked);
   const visible =
-    Boolean(dom.cropMargins && dom.cropMargins.checked) &&
+    cropOn &&
     state.compare.mode !== 'source' &&
     !state.running &&
     !isReplaying() &&
     Boolean(state.finalSvg || state.draftSvg);
-  if (!visible) {
+  let plan = null;
+  if (visible) {
+    try {
+      plan = cropExportPlan(state.finalSvg || state.draftSvg);
+    } catch {
+      plan = null;
+    }
+  }
+  const displayCrop = plan && (plan.content || plan.crop);
+  const canvasCrop = visible && displayCrop;
+  if (canvasCrop) {
+    const key = formatCropViewBox(displayCrop);
+    const currentViewBox = dom.liveSvg ? dom.liveSvg.getAttribute('viewBox') : '';
+    if (
+      key !== state.canvasCropKey ||
+      currentViewBox !== key ||
+      !document.body.classList.contains('canvas-cropped')
+    ) {
+      state.canvasCropKey = key;
+      applyCanvasCrop(displayCrop);
+      if (compareIsActive()) renderCompareLayers();
+    }
     overlay.hidden = true;
     state.cropPreviewKey = '';
     return;
   }
-  let plan = null;
-  try {
-    plan = cropExportPlan(state.finalSvg || state.draftSvg);
-  } catch {
-    plan = null;
+  if (clearCanvasCrop() && compareIsActive()) renderCompareLayers();
+  if (!visible) {
+    overlay.hidden = true;
+    state.cropPreviewKey = '';
+    return;
   }
   const rect = plan ? cropOverlayRect(plan.crop, plan.canvas) : null;
   if (!rect) {
@@ -822,11 +888,7 @@ function toast(kind, message, title = '', options = {}) {
       if (!hadFocus) return;
       // A toast can sit above an open drawer; after dismissing it, do not
       // leave keyboard focus on <body> behind the modal drawer.
-      const drawer = document.body.classList.contains('rail-open')
-        ? dom.rail
-        : document.body.classList.contains('inspector-open')
-          ? dom.inspector
-          : null;
+      const drawer = document.body.classList.contains('inspector-open') ? dom.inspector : null;
       if (drawer) focusFirstControl(drawer);
     }, 180);
   };
@@ -1174,14 +1236,25 @@ function updateControls() {
     dom.sessionName.placeholder = 'Untitled session';
   }
   if (dom.newSessionBtn) dom.newSessionBtn.disabled = busy || state.starting;
-  dom.dropzone.disabled = busy;
-  dom.fileInput.disabled = busy;
-  dom.clearFile.hidden = !hasImage;
-  dom.clearFile.disabled = busy;
+  const demoMode = isDemoMode();
+  if (dom.fileInput) dom.fileInput.disabled = busy || state.starting || demoMode;
+  if (dom.chooseFileBtn) {
+    dom.chooseFileBtn.disabled = busy || state.starting || demoMode;
+    dom.chooseFileBtn.title = demoMode
+      ? DEMO_UPLOAD_REASON
+      : hasImage
+        ? 'Choose a different image'
+        : 'Choose an image to trace';
+  }
+  if (dom.clearFile) {
+    dom.clearFile.hidden = !hasImage;
+    dom.clearFile.disabled = busy || state.starting;
+  }
   dom.demoBtn.disabled = busy || state.starting || !state.online || gate.blocked;
   dom.emptyDemoBtn.disabled = busy || state.starting || !state.online || gate.blocked;
   if (dom.stageCancelBtn) {
-    dom.stageCancelBtn.hidden = !(running && isRailDrawer());
+    const inspectorOpen = document.body.classList.contains('inspector-open');
+    dom.stageCancelBtn.hidden = !(running && isInspectorDrawer() && !inspectorOpen);
     dom.stageCancelBtn.disabled = running ? state.cancelRequested : false;
   }
 
@@ -1200,16 +1273,8 @@ function updateControls() {
   // The demo reason is announced once through #announcer; the visible notice is
   // not a second live region while it is showing the demo reason.
   const demoReasonShown = demoBlocked && gateText === DEMO_UPLOAD_REASON;
-  const railVisible = !isRailDrawer() || document.body.classList.contains('rail-open');
-  if (dom.gateNotice) {
-    dom.gateNotice.setAttribute(
-      'aria-live',
-      demoReasonShown || !railVisible ? 'off' : 'polite',
-    );
-  }
-  if (dom.emptyGateNotice) {
-    dom.emptyGateNotice.setAttribute('aria-live', railVisible ? 'off' : 'polite');
-  }
+  if (dom.gateNotice) dom.gateNotice.setAttribute('aria-live', demoReasonShown ? 'off' : 'polite');
+  if (dom.emptyGateNotice) dom.emptyGateNotice.setAttribute('aria-live', 'polite');
   if (demoReasonShown && !state.demoGateAnnounced) {
     state.demoGateAnnounced = true;
     announce(DEMO_UPLOAD_REASON);
@@ -1237,30 +1302,15 @@ function updateControls() {
   }
   if (dom.traceKbd) dom.traceKbd.textContent = stopping ? 'Esc' : '⌘↵';
 
-  const demoMode = isDemoMode();
   document.body.classList.toggle('demo-mode', demoMode);
+  if (dom.setupDropHint && !dom.setupDropHint.hidden) {
+    dom.setupDropHint.textContent = demoMode
+      ? 'Demo mode. Run the bundled demo from the top bar.'
+      : 'Drop an image on the canvas, or paste anywhere.';
+  }
   if (dom.emptyChooseBtn) dom.emptyChooseBtn.hidden = demoMode;
   if (dom.emptyModelsBtn) dom.emptyModelsBtn.hidden = !demoMode;
   if (dom.emptyDemoBtn) dom.emptyDemoBtn.classList.toggle('is-primary', demoMode);
-  if (dom.dropzone) {
-    dom.dropzone.setAttribute('aria-disabled', String(demoMode));
-    dom.dropzone.title = demoMode ? DEMO_UPLOAD_REASON : 'Choose an image to trace';
-    dom.dropzone.setAttribute(
-      'aria-label',
-      demoMode ? 'Demo mode — image uploads are disabled' : 'Choose an image to trace',
-    );
-    const dzTitle = dom.dropzone.querySelector('.dz-title');
-    const dzHint = dom.dropzone.querySelector('.dz-hint');
-    const dzFormats = dom.dropzone.querySelector('.dz-formats');
-    if (dzTitle) dzTitle.textContent = demoMode ? 'Demo mode' : 'Drop an image';
-    if (dzHint) {
-      dzHint.textContent = demoMode
-        ? 'Uploads need a local model'
-        : 'or click to browse · paste anywhere';
-    }
-    if (dzFormats) dzFormats.hidden = demoMode;
-  }
-  if (dom.imageHint) dom.imageHint.textContent = demoMode ? 'Demo' : 'Ready';
 
   const editorHeld = state.editor.mounted && !state.editor.valid;
   const hasDraft = Boolean(state.draftSvg);
@@ -1301,7 +1351,6 @@ function updateControls() {
     reason = 'Trace this saved source into a new session';
   }
   dom.traceBtn.title = reason;
-  dom.dropzone.title = busy ? 'A trace is in progress' : 'Choose an image to trace';
 
   syncTokenControl();
   syncModelsControls();
@@ -1315,15 +1364,15 @@ function updateControls() {
  * from a control they moved to.
  */
 function focusCancelOnStart() {
-  if (isRailDrawer() && dom.stageCancelBtn) {
-    dom.stageCancelBtn.hidden = false;
+  const inspectorOpen = document.body.classList.contains('inspector-open');
+  if (isInspectorDrawer() && !inspectorOpen && dom.stageCancelBtn && !dom.stageCancelBtn.hidden) {
     dom.stageCancelBtn.disabled = false;
     dom.stageCancelBtn.focus({ preventScroll: false });
     return;
   }
   if (!dom.traceBtn || dom.traceBtn.disabled) return;
-  if (dom.traceBtn.closest('[inert]') && isRailDrawer()) {
-    setRailOpen(true, { focus: false });
+  if (dom.traceBtn.closest('[inert]') && isInspectorDrawer()) {
+    setInspectorOpen(true, { focus: false });
   }
   if (!dom.traceBtn.closest('[inert]')) {
     dom.traceBtn.focus({ preventScroll: false });
@@ -1363,13 +1412,13 @@ function focusTraceAfterTerminal() {
     if (fallback && !fallback.disabled) fallback.focus({ preventScroll: true });
     return;
   }
-  if (isRailDrawer() && !document.body.classList.contains('rail-open')) {
-    // Never reopen the setup drawer over the finished canvas on a phone.
+  if (isInspectorDrawer() && !document.body.classList.contains('inspector-open')) {
+    // Never reopen the inspector over the finished canvas on a narrow screen.
     dom.stage.focus({ preventScroll: true });
     return;
   }
-  if (dom.traceBtn.closest('[inert]') && isRailDrawer()) {
-    setRailOpen(true, { focus: false });
+  if (dom.traceBtn.closest('[inert]') && isInspectorDrawer()) {
+    setInspectorOpen(true, { focus: false });
   }
   if (!dom.traceBtn.closest('[inert]')) {
     dom.traceBtn.focus({ preventScroll: false });
@@ -1548,26 +1597,30 @@ function showPreviewError(message) {
 
 /**
  * Make sure a persistent preview error is exposed before its text is set:
- * on mobile the error lives in the closed setup drawer, so open that drawer
- * first (without stealing focus) and only then update the live alert.
+ * on mobile the error lives in the closed inspector, so open Setup first
+ * (without stealing focus) and only then update the live alert.
  */
 function revealPreviewError(message) {
-  if (isRailDrawer() && !document.body.classList.contains('rail-open')) {
-    setRailOpen(true, { focus: false });
-  }
   showPreviewError(message);
+  if (state.inspectorTab !== 'setup') setInspectorTab('setup');
+  if (isInspectorDrawer() && !document.body.classList.contains('inspector-open')) {
+    setInspectorOpen(true, { focus: false });
+  }
+  window.requestAnimationFrame(() => {
+    try {
+      dom.previewError.scrollIntoView({ block: 'nearest' });
+    } catch {
+      /* detached */
+    }
+  });
 }
 
-/**
- * Rejection before a preview can even be requested (.txt, oversize).
- * The inline role=alert message is persistent; bring the rail into view on
- * mobile and focus its dropzone so the error is announced and reachable.
- */
+/** Rejection before a preview can be requested (.txt, oversize). */
 function rejectSelectedFile(message) {
   revealPreviewError(message);
   window.requestAnimationFrame(() => {
-    if (dom.dropzone && !dom.dropzone.disabled) {
-      dom.dropzone.focus({ preventScroll: false });
+    if (dom.chooseFileBtn && !dom.chooseFileBtn.disabled) {
+      dom.chooseFileBtn.focus({ preventScroll: false });
     }
   });
 }
@@ -1895,38 +1948,36 @@ function updateFileUI() {
   const demoSource = !fileSource && state.demoPreview ? state.demoPreview : null;
   const loadedSource = !fileSource && !demoSource && state.loadedSource ? state.loadedSource : null;
   const source = fileSource || demoSource || loadedSource;
-  const sourceWidth = source
-    ? Number(fileSource ? (state.preview.width || fileSource.width || 0) : source.width || 0)
-    : 0;
-  const sourceHeight = source
-    ? Number(fileSource ? (state.preview.height || fileSource.height || 0) : source.height || 0)
-    : 0;
   const has = Boolean(source);
   syncEmptyState();
 
-  dom.dropzone.classList.toggle('has-file', has);
-  dom.dropzone.classList.toggle('is-demo', Boolean(demoSource));
-  dom.dropzone.classList.toggle('is-library', Boolean(loadedSource));
-  dzIdle.hidden = has;
-  dzPreview.hidden = !has;
-  dom.clearFile.hidden = !fileSource;
-  dom.imageNote.hidden = has;
-  if (dom.sourceFitNote) {
-    const square = sourceWidth > 0 && sourceHeight > 0 && Math.abs(sourceWidth - sourceHeight) <= 1;
-    dom.sourceFitNote.hidden = !has || square;
+  if (dom.clearFile) dom.clearFile.hidden = !fileSource;
+  if (dom.setupDropHint) {
+    dom.setupDropHint.hidden = has;
+    dom.setupDropHint.textContent = isDemoMode()
+      ? 'Demo mode. Run the bundled demo from the top bar.'
+      : 'Drop an image on the canvas, or paste anywhere.';
   }
+  if (dom.chooseFileBtn) dom.chooseFileBtn.textContent = has ? 'Replace' : 'Choose';
 
   const showAlpha = Boolean(
     fileSource && state.preview.status === 'ready' && state.preview.alpha,
   );
-  dom.alphaNote.hidden = !showAlpha;
-  dom.alphaNote.textContent = ALPHA_NOTE;
+  if (dom.alphaNote) {
+    dom.alphaNote.hidden = !showAlpha;
+    dom.alphaNote.textContent = ALPHA_NOTE;
+  }
 
   if (!has) {
     dom.previewImg.removeAttribute('src');
-    dom.previewImg.alt = 'Selected source image';
-    dom.dropzone.setAttribute('aria-label', 'Choose an image to trace');
-    dzReplace.textContent = 'Click to replace';
+    dom.previewImg.alt = '';
+    dom.sourceThumb?.classList.remove('has-image');
+    dom.fileName.textContent = 'No image selected';
+    dom.fileMeta.textContent = isDemoMode()
+      ? 'Uploads need a local model'
+      : 'PNG · JPG · HEIC · AVIF · WEBP';
+    dom.fileMeta.title = '';
+    if (dom.imageHint) dom.imageHint.textContent = isDemoMode() ? 'Demo' : 'None';
     syncCompareUI();
     return;
   }
@@ -1937,53 +1988,48 @@ function updateFileUI() {
     src = state.preview.url;
     fallback = state.preview.fallback;
   }
-  if (dom.previewImg.getAttribute('src') !== src) {
-    dom.previewImg.src = src;
-    dom.previewImg.alt = demoSource
-      ? 'Demo source image'
-      : loadedSource
-        ? 'Source image from the loaded trace'
-        : `Preview of ${fileSource.file.name || 'the selected image'}`;
+  if (src) {
+    if (dom.previewImg.getAttribute('src') !== src) {
+      dom.previewImg.src = src;
+      dom.previewImg.alt = demoSource
+        ? 'Demo source image'
+        : loadedSource
+          ? 'Source image from the loaded trace'
+          : `Preview of ${fileSource.file.name || 'the selected image'}`;
+    }
+    dom.sourceThumb?.classList.add('has-image');
+  } else {
+    dom.previewImg.removeAttribute('src');
+    dom.previewImg.alt = '';
+    dom.sourceThumb?.classList.remove('has-image');
   }
 
   if (demoSource) {
-    dom.dropzone.setAttribute(
-      'aria-label',
-      'Demo source: sunset. Click to choose a different image.',
-    );
-    dom.fileName.textContent = 'demo · sunset';
+    dom.fileName.textContent = 'Demo source';
     const dims =
       demoSource.width && demoSource.height
         ? `${fmt.number(demoSource.width)} × ${fmt.number(demoSource.height)}`
         : 'bundled demo';
-    dom.fileMeta.textContent = `${dims} · demo source`;
+    dom.fileMeta.textContent = `${dims} · demo`;
     dom.fileMeta.title = dom.fileMeta.textContent;
-    dzReplace.textContent = 'demo source';
+    if (dom.imageHint) dom.imageHint.textContent = 'Demo';
     syncCompareUI();
     return;
   }
 
   if (loadedSource) {
-    dom.dropzone.setAttribute(
-      'aria-label',
-      'Source image from the loaded trace. Click to choose a different image; tracing saves a new session.',
-    );
-    dom.fileName.textContent = loadedSource.name || 'source';
+    dom.fileName.textContent = loadedSource.name || 'Loaded source';
     const dims =
       loadedSource.width > 0 && loadedSource.height > 0
         ? `${fmt.number(loadedSource.width)} × ${fmt.number(loadedSource.height)}`
         : 'image';
     dom.fileMeta.textContent = dims;
     dom.fileMeta.title = dims;
-    dzReplace.textContent = 'loaded';
+    if (dom.imageHint) dom.imageHint.textContent = 'Loaded';
     syncCompareUI();
     return;
   }
 
-  dom.dropzone.setAttribute(
-    'aria-label',
-    `Selected image ${fileSource.file.name || 'image'}. Click to replace.`,
-  );
   dom.fileName.textContent = fileSource.file.name || 'image';
   const metaText = previewMetaText({
     status: state.preview.status,
@@ -1994,7 +2040,14 @@ function updateFileUI() {
   });
   dom.fileMeta.textContent = metaText;
   dom.fileMeta.title = metaText;
-  dzReplace.textContent = 'Click to replace';
+  if (dom.imageHint) {
+    dom.imageHint.textContent =
+      state.preview.status === 'loading'
+        ? 'Loading'
+        : state.preview.status === 'error'
+          ? 'Error'
+          : 'Ready';
+  }
   syncCompareUI();
 }
 
@@ -2303,6 +2356,7 @@ function syncInspectorTabs() {
   }
   const active = state.inspectorTab;
   const tabs = [
+    [dom.setupTab, 'setup'],
     [dom.codeTab, 'code'],
     [dom.editTab, 'edit'],
     [dom.metricsTab, 'metrics'],
@@ -2321,11 +2375,18 @@ function syncInspectorTabs() {
   if (dom.inspectorBody) {
     dom.inspectorBody.setAttribute(
       'aria-labelledby',
-      active === 'edit' ? 'editTab' : active === 'metrics' ? 'metricsTab' : 'codeTab',
+      active === 'setup'
+        ? 'setupTab'
+        : active === 'edit'
+          ? 'editTab'
+          : active === 'metrics'
+            ? 'metricsTab'
+            : 'codeTab',
     );
   }
+  if (dom.setupPanel) dom.setupPanel.hidden = active !== 'setup';
   if (dom.sourcePanel) {
-    dom.sourcePanel.hidden = active === 'metrics';
+    dom.sourcePanel.hidden = active !== 'code' && active !== 'edit';
     dom.sourcePanel.classList.toggle('is-editing', active === 'edit');
   }
   if (dom.metricsPanel) dom.metricsPanel.hidden = active !== 'metrics';
@@ -2335,9 +2396,10 @@ function syncInspectorTabs() {
       active === 'code' && !state.savedSvg && !sourceTraceAvailable();
   }
   if (dom.editBanner) dom.editBanner.hidden = active !== 'edit';
+  document.body.classList.toggle('inspector-setup', active === 'setup');
   document.body.classList.toggle('inspector-metrics', active === 'metrics');
   document.body.classList.toggle('inspector-editing', active === 'edit');
-  if (active !== 'metrics') measureEditorSoon();
+  if (active === 'code' || active === 'edit') measureEditorSoon();
 }
 
 function syncSourceTabs() {
@@ -2657,6 +2719,13 @@ function setSourceTab(tab, { focus = false, reveal = false, inspector = true } =
 function setInspectorTab(tab, { focus = false, reveal = false } = {}) {
   const editOn = sourceTabAvailable('edit');
   const next = tab === 'edit' && !editOn ? 'code' : tab;
+  if (next === 'setup') {
+    if (state.sourceTab === 'edit') flushEditSave();
+    state.inspectorTab = 'setup';
+    syncSourceTabs();
+    if (focus) dom.setupTab?.focus();
+    return;
+  }
   if (next === 'metrics') {
     if (state.sourceTab === 'edit') {
       flushEditSave();
@@ -3109,6 +3178,7 @@ function mountEditor(tab) {
   if (dom.editorWrap) dom.editorWrap.hidden = false;
   if (dom.sourceScroll) dom.sourceScroll.hidden = true;
   updateEditorStatus();
+  refreshLayersPanel();
   syncEditorControls();
   updateUndoRedo();
   updateCodeMeta();
@@ -3137,6 +3207,7 @@ function syncEditorControls() {
     dom.editorResetBtn.hidden = !editing || !state.editSvg;
     dom.editorResetBtn.disabled = !state.editSvg;
   }
+  syncLayersPanel();
   if (!hasDoc) {
     if (dom.editorUndoBtn) dom.editorUndoBtn.hidden = true;
     if (dom.editorRedoBtn) dom.editorRedoBtn.hidden = true;
@@ -3283,6 +3354,7 @@ function applyEditorDraft(text) {
   updateCanvasMeta();
   updateCodeMeta();
   updateControls();
+  refreshLayersPanel();
   scheduleEditSave(result.text);
 }
 
@@ -3603,7 +3675,7 @@ function updateEditorStatus() {
     } else if (!valid) {
       dom.editorMeta.textContent = 'Fix error';
     } else if (state.editor.selection) {
-      dom.editorMeta.textContent = 'Move · corners resize';
+      dom.editorMeta.textContent = 'Move · edges and corners resize';
     } else if (!state.editSvg) {
       dom.editorMeta.textContent = 'No edits';
     } else if (save === 'saving') {
@@ -3625,6 +3697,7 @@ function updateEditorStatus() {
     dom.editorResetBtn.hidden = !editing || !state.editSvg;
     dom.editorResetBtn.disabled = !state.editSvg;
   }
+  syncLayersPanel();
   syncEditBadge();
   updateUndoRedo();
 }
@@ -3725,6 +3798,7 @@ function hideSelection() {
   state.editor.selection = null;
   state.drag = null;
   if (state.editor.mounted) updateEditorStatus();
+  updateLayerSelectionUI();
 }
 
 /** Position the canvas selection box over the selected element. The box lives
@@ -3781,6 +3855,7 @@ function selectCanvasElement(element) {
   hideHoverHighlight();
   updateSelectionOverlay();
   updateEditorStatus();
+  updateLayerSelectionUI();
 }
 
 function setTagAttribute(tagText, name, value) {
@@ -3795,6 +3870,308 @@ function setTagAttribute(tagText, name, value) {
   return tagText.replace(/\s*\/?>$/, (match) => ` ${name}="${escaped}"${match}`);
 }
 
+
+const NON_LAYER_TAGS = new Set([
+  'defs', 'style', 'title', 'desc', 'metadata', 'lineargradient', 'radialgradient',
+  'stop', 'clippath', 'mask', 'pattern', 'symbol', 'marker', 'filter', 'feflood',
+  'feblend', 'fecolormatrix', 'fecomponenttransfer', 'fecomposite', 'feconvolvematrix',
+  'fediffuselighting', 'fedisplacementmap', 'fedistantlight', 'fedropshadow',
+  'fegaussianblur', 'feimage', 'femerge', 'femergenode', 'femorphology',
+  'feoffset', 'fepointlight', 'fespecularlighting', 'fespotlight', 'fetile',
+  'feturbulence', 'animate', 'animatemotion', 'animatetransform', 'mpath', 'set',
+]);
+
+function isDrawableLayer(element) {
+  if (!(element instanceof Element)) return false;
+  const tag = String(element.localName || '').toLowerCase();
+  return Boolean(tag) && !NON_LAYER_TAGS.has(tag);
+}
+
+function topLayerRecord(record) {
+  let node = record;
+  while (node && node.depth > 1) node = node.parent;
+  return node && node.depth === 1 ? node : null;
+}
+
+function layerRecords() {
+  const map = state.editor.map;
+  if (!map) return [];
+  return map.ranges.filter((record) => record.depth === 1 && isDrawableLayer(record.el));
+}
+
+function recordForSourceStart(start) {
+  const map = state.editor.map;
+  if (!map) return null;
+  return map.ranges.find((record) => record.sourceStart === start) || null;
+}
+
+function layerLabel(element) {
+  const id = String((element && element.getAttribute && element.getAttribute('id')) || '').trim();
+  if (id) return id;
+  const tag = String((element && element.localName) || 'layer').toLowerCase();
+  if (tag === 'text' || tag === 'tspan' || tag === 'textpath') {
+    const text = String((element && element.textContent) || '').replace(/\s+/g, ' ').trim();
+    if (text) return `“${text.slice(0, 28)}”`;
+  }
+  return tag;
+}
+
+function layerKindLabel(element) {
+  const tag = String((element && element.localName) || '?').toLowerCase();
+  if (tag === 'g') return 'G';
+  if (tag === 'text' || tag === 'tspan') return 'T';
+  if (tag === 'path') return 'P';
+  if (tag === 'rect' || tag === 'circle' || tag === 'ellipse' || tag === 'line' || tag === 'polyline' || tag === 'polygon') return 'S';
+  if (tag === 'image') return 'I';
+  return tag.slice(0, 1).toUpperCase() || '?';
+}
+
+function selectedLayerRecord() {
+  return state.editor.selection && state.editor.selection.record
+    ? state.editor.selection.record
+    : null;
+}
+
+function syncLayersPanel() {
+  const editing = state.sourceTab === 'edit' && Boolean(state.editor.instance);
+  const open = editing && state.editor.layersOpen;
+  if (dom.layersToggleBtn) {
+    dom.layersToggleBtn.hidden = !editing;
+    dom.layersToggleBtn.setAttribute('aria-pressed', String(open));
+    dom.layersToggleBtn.title = open ? 'Hide layers' : 'Show layers';
+  }
+  if (dom.layersPanel) dom.layersPanel.hidden = !open;
+  if (dom.sourcePane) dom.sourcePane.classList.toggle('is-layers-open', open);
+}
+
+function updateLayerActionState() {
+  const record = selectedLayerRecord();
+  const top = topLayerRecord(record);
+  const records = layerRecords();
+  const index = top ? records.indexOf(top) : -1;
+  const hasSelection = Boolean(record);
+  const first = index <= 0;
+  const last = index < 0 || index >= records.length - 1;
+  if (dom.layerDeleteBtn) dom.layerDeleteBtn.disabled = !hasSelection;
+  if (dom.layerBackBtn) dom.layerBackBtn.disabled = !hasSelection || first;
+  if (dom.layerBackwardBtn) dom.layerBackwardBtn.disabled = !hasSelection || first;
+  if (dom.layerForwardBtn) dom.layerForwardBtn.disabled = !hasSelection || last;
+  if (dom.layerFrontBtn) dom.layerFrontBtn.disabled = !hasSelection || last;
+}
+
+function updateLayerSelectionUI() {
+  const top = topLayerRecord(selectedLayerRecord());
+  if (dom.layerList) {
+    for (const row of dom.layerList.querySelectorAll('.layer-row')) {
+      const current = Boolean(top) && Number(row.dataset.start) === top.sourceStart;
+      row.classList.toggle('is-current', current);
+      if (current) row.setAttribute('aria-current', 'true');
+      else row.removeAttribute('aria-current');
+    }
+  }
+  updateLayerActionState();
+}
+
+function refreshLayersPanel() {
+  syncLayersPanel();
+  if (!dom.layerList) return;
+  if (state.sourceTab !== 'edit' || !state.editor.map) {
+    dom.layerList.replaceChildren();
+    if (dom.layerCount) dom.layerCount.textContent = '0';
+    if (dom.layersEmpty) dom.layersEmpty.hidden = false;
+    updateLayerActionState();
+    return;
+  }
+  const scrollTop = dom.layerList.scrollTop;
+  const records = layerRecords();
+  const fragment = document.createDocumentFragment();
+  for (const record of records.slice().reverse()) {
+    const item = document.createElement('li');
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'layer-row';
+    row.dataset.start = String(record.sourceStart);
+    row.dataset.line = String(record.start);
+    const kind = document.createElement('span');
+    kind.className = 'layer-kind';
+    kind.setAttribute('aria-hidden', 'true');
+    kind.textContent = layerKindLabel(record.el);
+    const name = document.createElement('span');
+    name.className = 'layer-name';
+    name.textContent = layerLabel(record.el);
+    const count = document.createElement('span');
+    count.className = 'layer-child';
+    const children = record.el.children ? record.el.children.length : 0;
+    count.textContent = children ? String(children) : '';
+    row.title = `${String(record.el.localName || 'layer')} · ${layerLabel(record.el)}`;
+    row.append(kind, name, count);
+    item.append(row);
+    fragment.append(item);
+  }
+  dom.layerList.replaceChildren(fragment);
+  dom.layerList.scrollTop = scrollTop;
+  if (dom.layerCount) dom.layerCount.textContent = String(records.length);
+  if (dom.layersEmpty) dom.layersEmpty.hidden = records.length > 0;
+  updateLayerSelectionUI();
+}
+
+function focusCurrentLayerRow() {
+  const row = dom.layerList ? dom.layerList.querySelector('.layer-row.is-current') : null;
+  if (row) row.focus({ preventScroll: true });
+}
+
+function flushEditorDraft() {
+  if (!state.editor.pendingApply) return;
+  window.clearTimeout(state.editor.pendingApply);
+  state.editor.pendingApply = 0;
+  const instance = state.editor.instance;
+  if (instance) applyEditorDraft(instance.getValue());
+}
+
+function editSelectionForLayers() {
+  const before = selectedLayerRecord();
+  const sourceStart = before ? before.sourceStart : null;
+  flushEditorDraft();
+  if (!state.editor.valid) {
+    toast('warn', 'Fix the SVG error before editing layers.', 'Layers');
+    return null;
+  }
+  if (sourceStart !== null) {
+    const record = recordForSourceStart(sourceStart);
+    if (record) {
+      selectCanvasElement(record.el);
+      return record;
+    }
+  }
+  return selectedLayerRecord();
+}
+
+function layerRemovalRange(text, record) {
+  if (!record || !record.sourceStart || !record.sourceEnd) return null;
+  let from = record.sourceStart;
+  let to = record.sourceEnd;
+  if (to <= from) return null;
+  const lineStart = text.lastIndexOf('\n', from - 1) + 1;
+  if (text.slice(lineStart, from).trim() === '') from = lineStart;
+  const newline = text.indexOf('\n', to);
+  if (newline === -1) {
+    if (text.slice(to).trim() === '') to = text.length;
+  } else if (text.slice(to, newline).trim() === '') {
+    to = newline + 1;
+  }
+  return { from, to };
+}
+
+function deleteSelectedLayer() {
+  if (state.sourceTab !== 'edit' || !state.editor.instance) return;
+  const record = editSelectionForLayers();
+  if (!record) return;
+  const text = state.editor.instance.getValue();
+  const range = layerRemovalRange(text, record);
+  if (!range || range.to <= range.from) return;
+  const parent = record.parent && record.parent.depth >= 1 ? record.parent : null;
+  const parentStart = parent ? parent.sourceStart : null;
+  const parentLine = parent ? parent.start : null;
+  const top = topLayerRecord(record);
+  const records = layerRecords();
+  const topIndex = top ? records.indexOf(top) : -1;
+  const next = text.slice(0, range.from) + text.slice(range.to);
+  if (!next.trim() || next === text) return;
+  state.editor.instance.setDoc(next);
+  applyEditorDraft(next);
+  flushEditorDraft();
+  if (parentStart !== null) {
+    const parentRecord = recordForSourceStart(parentStart);
+    const parentElement = parentRecord
+      ? parentRecord.el
+      : state.editor.map
+        ? elementForLine(state.editor.map, parentLine)
+        : null;
+    if (parentElement) {
+      selectCanvasElement(parentElement);
+      state.editor.instance?.scrollToLine(parentRecord ? parentRecord.start : parentLine);
+    } else hideSelection();
+  } else {
+    const layers = layerRecords();
+    if (layers.length) {
+      const nextLayer = layers[Math.min(Math.max(topIndex, 0), layers.length - 1)];
+      selectCanvasElement(nextLayer.el);
+      state.editor.instance?.scrollToLine(nextLayer.start);
+    } else {
+      hideSelection();
+    }
+  }
+  refreshLayersPanel();
+  focusCurrentLayerRow();
+  announce('Layer deleted.');
+}
+
+function topLevelSourceParts(map, text) {
+  if (!map) return null;
+  const records = map.ranges
+    .filter((record) => record.depth === 1)
+    .sort((a, b) => a.sourceStart - b.sourceStart);
+  if (!records.length) return null;
+  const close = text.lastIndexOf('</svg');
+  if (close < 0 || close < records[records.length - 1].sourceEnd) return null;
+  const prefix = text.slice(0, records[0].sourceStart);
+  const suffix = text.slice(close);
+  const blocks = records.map((record, index) =>
+    text.slice(
+      record.sourceStart,
+      index + 1 < records.length ? records[index + 1].sourceStart : close,
+    ),
+  );
+  return { records, blocks, prefix, suffix };
+}
+
+function reorderSelectedLayer(mode) {
+  if (state.sourceTab !== 'edit' || !state.editor.instance) return;
+  const record = editSelectionForLayers();
+  if (!record) return;
+  const top = topLayerRecord(record);
+  if (!top) return;
+  const text = state.editor.instance.getValue();
+  const map = state.editor.map;
+  const parts = topLevelSourceParts(map, text);
+  if (!parts) return;
+  const drawable = parts.records.filter((item) => isDrawableLayer(item.el));
+  const index = drawable.indexOf(top);
+  if (index < 0) return;
+  let target = index;
+  if (mode === 'front') target = drawable.length - 1;
+  else if (mode === 'back') target = 0;
+  else if (mode === 'forward') target = Math.min(drawable.length - 1, index + 1);
+  else if (mode === 'backward') target = Math.max(0, index - 1);
+  if (target === index) return;
+  const reordered = drawable.slice();
+  const [moved] = reordered.splice(index, 1);
+  reordered.splice(target, 0, moved);
+  const blockByRecord = new Map(parts.records.map((item, slot) => [item, parts.blocks[slot]]));
+  const drawableSet = new Set(drawable);
+  let cursor = 0;
+  const nextBlocks = parts.records.map((item) => {
+    if (!drawableSet.has(item)) return blockByRecord.get(item);
+    return blockByRecord.get(reordered[cursor++]);
+  });
+  const next = parts.prefix + nextBlocks.join('') + parts.suffix;
+  if (next === text) return;
+  state.editor.instance.setDoc(next);
+  applyEditorDraft(next);
+  flushEditorDraft();
+  const layers = layerRecords();
+  const movedLayer = layers[target];
+  if (movedLayer) {
+    selectCanvasElement(movedLayer.el);
+    state.editor.instance?.scrollToLine(movedLayer.start);
+  }
+  refreshLayersPanel();
+  focusCurrentLayerRow();
+  const label =
+    mode === 'front' ? 'to front' : mode === 'back' ? 'to back' : mode === 'forward' ? 'forward' : 'backward';
+  announce(`Layer moved ${label}.`);
+}
+
 function commitCanvasTransform(record, transform) {
   const instance = state.editor.instance;
   if (!instance || !record) return;
@@ -3805,12 +4182,18 @@ function commitCanvasTransform(record, transform) {
   if (!tag) return;
   const updated = setTagAttribute(tag, 'transform', transform);
   if (updated === tag) return;
+  const start = record.sourceStart;
   const line = record.start;
   instance.replaceRange(from, to, updated);
+  if (state.editor.pendingApply) {
+    window.clearTimeout(state.editor.pendingApply);
+    state.editor.pendingApply = 0;
+  }
   applyEditorDraft(instance.getValue());
-  // Re-render replaced the node: re-select the same source line so the handles
-  // stay available for a second move or resize.
-  const next = state.editor.map ? elementForLine(state.editor.map, line) : null;
+  // Re-render replaced the node: re-select by source offset. Line lookup is
+  // ambiguous when a document keeps several siblings on one line.
+  const nextRecord = recordForSourceStart(start);
+  const next = nextRecord ? nextRecord.el : state.editor.map ? elementForLine(state.editor.map, line) : null;
   if (next) selectCanvasElement(next);
   else hideSelection();
 }
@@ -3842,32 +4225,70 @@ function startMoveDrag(event, element, record) {
   dom.editSelection.classList.add('is-dragging');
 }
 
-function startResizeDrag(event, element, record) {
-  const point = canvasDragPoint(event, element);
-  if (!point) return;
-  const parent = element.parentNode;
+function parentBounds(element) {
+  const parent = element && element.parentNode;
   const parentCTM = parent && parent.getScreenCTM ? parent.getScreenCTM() : null;
-  const elementCTM = element.getCTM ? element.getCTM() : null;
-  if (!parentCTM || !elementCTM) return;
-  let center;
+  if (!parentCTM) return null;
   try {
-    const bbox = element.getBBox();
-    const toParent = parentCTM.inverse().multiply(elementCTM);
-    center = new DOMPoint(
-      bbox.x + bbox.width / 2,
-      bbox.y + bbox.height / 2,
-    ).matrixTransform(toParent);
+    const rect = element.getBoundingClientRect();
+    if (!(rect.width > 0.01) || !(rect.height > 0.01)) return null;
+    const corners = [
+      [rect.left, rect.top],
+      [rect.right, rect.top],
+      [rect.left, rect.bottom],
+      [rect.right, rect.bottom],
+    ].map(([x, y]) => new DOMPoint(x, y).matrixTransform(parentCTM.inverse()));
+    const xs = corners.map((point) => point.x);
+    const ys = corners.map((point) => point.y);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    if (!(maxX - minX > 0.01) || !(maxY - minY > 0.01)) return null;
+    return { minX, maxX, minY, maxY, centerX: (minX + maxX) / 2, centerY: (minY + maxY) / 2 };
   } catch {
-    return;
+    return null;
   }
-  const startDist = Math.max(0.001, Math.hypot(point.x - center.x, point.y - center.y));
+}
+
+function startResizeDrag(event, element, record, handle) {
+  const point = canvasDragPoint(event, element);
+  const bounds = parentBounds(element);
+  if (!point || !bounds) return;
+  const axes = {
+    nw: { x: true, y: true },
+    ne: { x: true, y: true },
+    sw: { x: true, y: true },
+    se: { x: true, y: true },
+    n: { x: false, y: true },
+    s: { x: false, y: true },
+    w: { x: true, y: false },
+    e: { x: true, y: false },
+  }[handle] || { x: true, y: true };
+  const anchor = {
+    nw: { x: bounds.maxX, y: bounds.maxY },
+    ne: { x: bounds.minX, y: bounds.maxY },
+    sw: { x: bounds.maxX, y: bounds.minY },
+    se: { x: bounds.minX, y: bounds.minY },
+    n: { x: bounds.centerX, y: bounds.maxY },
+    s: { x: bounds.centerX, y: bounds.minY },
+    w: { x: bounds.maxX, y: bounds.centerY },
+    e: { x: bounds.minX, y: bounds.centerY },
+  }[handle] || { x: bounds.minX, y: bounds.minY };
+  const startDX = point.x - anchor.x;
+  const startDY = point.y - anchor.y;
+  if (axes.x && Math.abs(startDX) < 0.01) return;
+  if (axes.y && Math.abs(startDY) < 0.01) return;
   state.drag = {
     mode: 'resize',
     element,
     record,
     base: element.getAttribute('transform') || '',
-    center,
-    startDist,
+    anchor,
+    axes,
+    start: point,
+    startDX,
+    startDY,
     pending: '',
     moved: 0,
     pointerId: event.pointerId,
@@ -3916,13 +4337,21 @@ function handleCanvasPointerMove(event) {
     drag.pending = `translate(${round(dx)} ${round(dy)})${base}`;
     drag.moved = Math.hypot(dx, dy);
   } else if (drag.mode === 'resize') {
-    const distance = Math.hypot(point.x - drag.center.x, point.y - drag.center.y);
-    const scale = Math.max(0.05, Math.min(20, distance / drag.startDist));
-    if (Math.abs(scale - 1) < 0.001) return;
+    let scaleX = 1;
+    let scaleY = 1;
+    if (drag.axes.x) {
+      scaleX = (point.x - drag.anchor.x) / drag.startDX;
+    }
+    if (drag.axes.y) {
+      scaleY = (point.y - drag.anchor.y) / drag.startDY;
+    }
+    scaleX = Math.max(0.02, Math.min(100, scaleX));
+    scaleY = Math.max(0.02, Math.min(100, scaleY));
+    if (Math.abs(scaleX - 1) < 0.001 && Math.abs(scaleY - 1) < 0.001) return;
     const round = (value) => Math.round(value * 1000) / 1000;
     const base = drag.base ? ` ${drag.base}` : '';
-    drag.pending = `translate(${round(drag.center.x)} ${round(drag.center.y)}) scale(${round(scale)}) translate(${round(-drag.center.x)} ${round(-drag.center.y)})${base}`;
-    drag.moved = Math.abs(scale - 1) * 100;
+    drag.pending = `translate(${round(drag.anchor.x)} ${round(drag.anchor.y)}) scale(${round(scaleX)} ${round(scaleY)}) translate(${round(-drag.anchor.x)} ${round(-drag.anchor.y)})${base}`;
+    drag.moved = Math.max(Math.abs(scaleX - 1), Math.abs(scaleY - 1)) * 100;
   }
   if (!drag.pending) return;
   drag.element.setAttribute('transform', drag.pending);
@@ -3944,7 +4373,10 @@ function handleSelectionHandleDown(event) {
   if (event.button !== 0) return;
   event.preventDefault();
   event.stopPropagation();
-  startResizeDrag(event, selection.element, selection.record);
+  const handle = event.currentTarget instanceof Element
+    ? event.currentTarget.dataset.handle
+    : null;
+  startResizeDrag(event, selection.element, selection.record, handle || 'se');
   if (!state.drag) return;
   try {
     event.target.setPointerCapture(event.pointerId);
@@ -4083,26 +4515,12 @@ function clearCanvasHover() {
 /* Layout, canvas zoom, compare slider                                 */
 /* ------------------------------------------------------------------ */
 
-function setPanelCollapsed(kind, collapsed, { persist = true } = {}) {
-  const rail = kind === 'rail';
-  const cls = rail ? 'rail-collapsed' : 'inspector-collapsed';
-  document.body.classList.toggle(cls, Boolean(collapsed));
-  const btn = rail ? dom.railCollapseBtn : dom.inspectorCollapseBtn;
-  if (btn) {
-    const label = `${collapsed ? 'Show' : 'Hide'} ${rail ? 'setup' : 'inspector'}`;
-    // aria-pressed describes whether the panel is visible, not whether the
-    // body class happens to be named "collapsed".
-    btn.setAttribute('aria-pressed', String(!collapsed));
-    btn.title = label;
-    btn.setAttribute('aria-label', label);
-  }
-  if (!rail) syncInspectorToggleUI();
+function setInspectorCollapsed(collapsed, { persist = true } = {}) {
+  document.body.classList.toggle('inspector-collapsed', Boolean(collapsed));
+  syncInspectorToggleUI();
   if (persist) {
     try {
-      window.localStorage.setItem(
-        `vixel.${rail ? 'rail' : 'inspector'}Collapsed`,
-        collapsed ? '1' : '0',
-      );
+      window.localStorage.setItem('vixel.inspectorCollapsed', collapsed ? '1' : '0');
     } catch {
       /* private mode */
     }
@@ -4123,29 +4541,20 @@ function syncInspectorToggleUI() {
 }
 
 function initLayoutToggles() {
-  let rail = false;
   let inspector = false;
   try {
-    rail = window.localStorage.getItem('vixel.railCollapsed') === '1';
     inspector = window.localStorage.getItem('vixel.inspectorCollapsed') === '1';
   } catch {
     /* private mode */
   }
-  setPanelCollapsed('rail', rail, { persist: false });
-  setPanelCollapsed('inspector', inspector, { persist: false });
+  setInspectorCollapsed(inspector, { persist: false });
   syncInspectorToggleUI();
-  dom.railCollapseBtn?.addEventListener('click', () => {
-    setPanelCollapsed('rail', !document.body.classList.contains('rail-collapsed'));
-  });
   dom.inspectorCollapseBtn?.addEventListener('click', () => {
     if (isInspectorDrawer()) {
       setInspectorOpen(!document.body.classList.contains('inspector-open'));
       return;
     }
-    setPanelCollapsed(
-      'inspector',
-      !document.body.classList.contains('inspector-collapsed'),
-    );
+    setInspectorCollapsed(!document.body.classList.contains('inspector-collapsed'));
   });
 }
 
@@ -4238,6 +4647,9 @@ function renderCompareVisual(kind) {
     root.removeAttribute('width');
     root.removeAttribute('height');
     root.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+    if (state.canvasCrop) {
+      root.setAttribute('viewBox', formatCropViewBox(state.canvasCrop));
+    }
     return root;
   } catch {
     return null;
@@ -4515,6 +4927,32 @@ function bindStageTools() {
     : []) {
     handle.addEventListener('pointerdown', handleSelectionHandleDown);
   }
+  dom.layersToggleBtn?.addEventListener('click', () => {
+    state.editor.layersOpen = !state.editor.layersOpen;
+    refreshLayersPanel();
+    state.editor.instance?.measure();
+  });
+  dom.layerList?.addEventListener('click', (event) => {
+    if (!(event.target instanceof Element)) return;
+    const row = event.target.closest('.layer-row');
+    if (!row || state.sourceTab !== 'edit') return;
+    flushEditorDraft();
+    if (!state.editor.valid || !state.editor.map) return;
+    const start = Number(row.dataset.start);
+    const record = recordForSourceStart(start);
+    if (!record) return;
+    selectCanvasElement(record.el);
+    state.editor.instance?.scrollToLine(record.start);
+  });
+  const layerAction = (mode) => {
+    if (mode === 'delete') deleteSelectedLayer();
+    else reorderSelectedLayer(mode);
+  };
+  dom.layerFrontBtn?.addEventListener('click', () => layerAction('front'));
+  dom.layerForwardBtn?.addEventListener('click', () => layerAction('forward'));
+  dom.layerBackwardBtn?.addEventListener('click', () => layerAction('backward'));
+  dom.layerBackBtn?.addEventListener('click', () => layerAction('back'));
+  dom.layerDeleteBtn?.addEventListener('click', () => layerAction('delete'));
 
   let splitDrag = null;
   const card = document.querySelector('.paper');
@@ -6653,9 +7091,8 @@ function setLibraryBackgroundInert(inert) {
   }
 }
 
-/** Desktop Sessions covers the footer and inspector; keep covered controls
-    out of the tab order without making the whole studio modal (the rail's
-    Trace action stays reachable). */
+/** The Sessions sheet covers the stage footer, so keep those controls out of
+    the tab order. The inspector stays active beside the sheet. */
 function setLibraryCoveredInert(inert) {
   for (const selector of ['.stage-foot']) {
     const el = document.querySelector(selector);
@@ -6683,7 +7120,6 @@ function setLibraryOpen(open, { restoreFocus = true } = {}) {
       dom.library.removeAttribute('aria-labelledby');
     }
     setInspectorOpen(false, { focus: false, restoreFocus: false });
-    setRailOpen(false, { focus: false, restoreFocus: false });
     // Apply the inert contract after the drawers close: their own a11y sync
     // resets backgrounds and would otherwise clear this.
     if (modal) {
@@ -6701,6 +7137,9 @@ function setLibraryOpen(open, { restoreFocus = true } = {}) {
     dom.library.removeAttribute('role');
     dom.library.removeAttribute('aria-modal');
     dom.library.removeAttribute('aria-labelledby');
+    state.librarySelecting = false;
+    state.librarySelection.clear();
+    updateLibrarySelectionUI();
     setLibraryBackgroundInert(false);
     setLibraryCoveredInert(false);
     syncDrawerA11y();
@@ -6710,6 +7149,145 @@ function setLibraryOpen(open, { restoreFocus = true } = {}) {
         dom.libraryBtn.focus();
       }
     }
+  }
+}
+
+function selectedLibraryItems() {
+  return state.library.filter((item) => state.librarySelection.has(String(item.id)));
+}
+
+function updateLibrarySelectionUI() {
+  const selecting = state.librarySelecting;
+  const count = state.librarySelection.size;
+  document.body.classList.toggle('library-selecting', selecting);
+  document.body.classList.toggle('library-has-selection', count > 0);
+  if (dom.libraryTitle) {
+    dom.libraryTitle.textContent = selecting
+      ? count
+        ? `${fmt.number(count)} selected`
+        : 'Select sessions'
+      : 'Sessions';
+  }
+  if (dom.librarySub) dom.librarySub.hidden = selecting;
+  if (dom.newSessionBtn) dom.newSessionBtn.hidden = selecting;
+  if (dom.refreshLibraryBtn) dom.refreshLibraryBtn.hidden = selecting;
+  if (dom.selectModeBtn) {
+    dom.selectModeBtn.setAttribute('aria-pressed', String(selecting));
+    dom.selectModeBtn.setAttribute(
+      'aria-label',
+      selecting ? 'Finish selecting sessions' : 'Select sessions for bulk deletion',
+    );
+    dom.selectModeBtn.title = selecting
+      ? 'Finish selecting'
+      : 'Select sessions for bulk deletion';
+  }
+  if (dom.selectModeLabel) dom.selectModeLabel.textContent = selecting ? 'Done' : 'Select';
+  if (dom.selectModeBtn) {
+    dom.selectModeBtn.disabled =
+      state.libraryDeleting || (!selecting && state.library.length === 0);
+  }
+  if (dom.bulkDeleteBtn) {
+    dom.bulkDeleteBtn.hidden = !selecting;
+    dom.bulkDeleteBtn.disabled = !selecting || count === 0 || state.libraryDeleting;
+    dom.bulkDeleteBtn.setAttribute(
+      'aria-label',
+      count ? `Delete ${fmt.number(count)} selected sessions` : 'Delete selected sessions',
+    );
+  }
+  if (dom.bulkDeleteLabel) {
+    dom.bulkDeleteLabel.textContent = state.libraryDeleting
+      ? 'Deleting…'
+      : count
+        ? `Delete ${fmt.number(count)}`
+        : 'Delete';
+  }
+}
+
+function clearLibrarySelection() {
+  state.librarySelection.clear();
+  for (const card of dom.libraryList.querySelectorAll('.lib-card')) {
+    card.classList.remove('is-selected');
+    const checkbox = card.querySelector('.lib-select');
+    if (checkbox) checkbox.checked = false;
+  }
+  updateLibrarySelectionUI();
+}
+
+function setLibrarySelecting(selecting) {
+  const next = Boolean(selecting);
+  if (state.librarySelecting === next) return;
+  state.librarySelecting = next;
+  state.librarySelection.clear();
+  renderLibrary();
+  if (next) dom.selectModeBtn?.focus({ preventScroll: true });
+}
+
+async function bulkDeleteSelected() {
+  if (state.libraryDeleting) return;
+  const items = selectedLibraryItems();
+  if (!items.length) return;
+  const n = items.length;
+  const ok = await askConfirm({
+    kicker: 'Delete sessions',
+    title: `Remove ${fmt.number(n)} ${n === 1 ? 'session' : 'sessions'}?`,
+    copy: `This removes the selected ${n === 1 ? 'session and its source image' : 'sessions and their source images'} from local history. It cannot be undone.`,
+    confirm: `Delete ${fmt.number(n)}`,
+  });
+  if (!ok) return;
+  const currentDeleted = items.some(
+    (item) => String(item.id) === String(state.libraryId),
+  );
+  state.libraryDeleting = true;
+  updateLibrarySelectionUI();
+  const results = await Promise.allSettled(
+    items.map(async (item) => {
+      const res = await fetch(`/api/library/${encodeURIComponent(item.id)}`, {
+        method: 'DELETE',
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) throw new Error(`The server returned ${res.status}.`);
+      return String(item.id);
+    }),
+  );
+  const deleted = new Set();
+  let failed = 0;
+  for (let index = 0; index < results.length; index += 1) {
+    const result = results[index];
+    if (result.status === 'fulfilled') deleted.add(String(items[index].id));
+    else failed += 1;
+  }
+  state.libraryDeleting = false;
+  state.library = state.library.filter((item) => !deleted.has(String(item.id)));
+  state.librarySelection.clear();
+  if (currentDeleted && state.libraryId && !state.library.some((item) => String(item.id) === String(state.libraryId))) {
+    clearLoadedTraceView();
+    clearOutput();
+    releaseLoadedSource();
+    setSessionTitleInput('');
+    updateFileUI();
+    updateCanvasMeta();
+    renderStatus();
+  }
+  if (!state.library.length) state.librarySelecting = false;
+  setLibraryCount(state.library.length);
+  renderLibrary();
+  updateControls();
+  if (state.libraryOpen) {
+    dom.selectModeBtn?.focus({ preventScroll: true });
+  }
+  if (failed) {
+    toast(
+      'warn',
+      deleted.size
+        ? `Deleted ${fmt.number(deleted.size)} ${deleted.size === 1 ? 'session' : 'sessions'}; ${fmt.number(failed)} could not be removed.`
+        : `Could not delete the selected ${failed === 1 ? 'session' : 'sessions'}.`,
+    );
+  } else {
+    toast(
+      'success',
+      `Deleted ${fmt.number(deleted.size)} ${deleted.size === 1 ? 'session' : 'sessions'}.`,
+    );
   }
 }
 
@@ -6728,6 +7306,10 @@ function renderLibrary() {
   );
   dom.libraryList.replaceChildren();
   const items = state.library;
+  const validIds = new Set(items.map((item) => String(item.id || '')));
+  for (const id of state.librarySelection) {
+    if (!validIds.has(id)) state.librarySelection.delete(id);
+  }
   dom.libraryEmpty.hidden = items.length > 0;
   dom.libraryEmpty.textContent =
     state.libraryLoading
@@ -6747,13 +7329,31 @@ function renderLibrary() {
     li.className = 'lib-card';
     li.dataset.id = id;
     if (current) li.classList.add('is-current');
+    const selected = state.librarySelection.has(id);
+    if (selected) li.classList.add('is-selected');
+
+    const select = document.createElement('input');
+    select.type = 'checkbox';
+    select.className = 'lib-select';
+    select.checked = selected;
+    select.setAttribute('aria-label', `Select session “${sessionTitle(item)}”`);
+    select.addEventListener('change', () => {
+      if (select.checked) state.librarySelection.add(id);
+      else state.librarySelection.delete(id);
+      li.classList.toggle('is-selected', select.checked);
+      updateLibrarySelectionUI();
+    });
 
     const open = document.createElement('button');
     open.type = 'button';
     open.className = 'lib-open';
     open.setAttribute(
       'aria-label',
-      current ? `${libraryOpenLabel(item)} (currently viewing)` : libraryOpenLabel(item),
+      state.librarySelecting
+        ? `Select session “${sessionTitle(item)}”`
+        : current
+          ? `${libraryOpenLabel(item)} (currently viewing)`
+          : libraryOpenLabel(item),
     );
     if (current) open.setAttribute('aria-current', 'true');
 
@@ -6809,7 +7409,18 @@ function renderLibrary() {
     meta.append(time, summary);
 
     open.append(thumb, title, meta);
-    open.addEventListener('click', () => loadLibraryItem(item, open));
+    open.addEventListener('click', () => {
+      if (state.librarySelecting) {
+        const next = !state.librarySelection.has(id);
+        if (next) state.librarySelection.add(id);
+        else state.librarySelection.delete(id);
+        select.checked = next;
+        li.classList.toggle('is-selected', next);
+        updateLibrarySelectionUI();
+        return;
+      }
+      loadLibraryItem(item, open);
+    });
 
     const rename = document.createElement('button');
     rename.type = 'button';
@@ -6836,9 +7447,11 @@ function renderLibrary() {
       deleteLibraryItem(item);
     });
 
-    li.append(open, rename, del);
+    li.append(select, open, rename, del);
     dom.libraryList.append(li);
   }
+
+  updateLibrarySelectionUI();
 
   if (focusedId && state.libraryOpen) {
     const card = dom.libraryList.querySelector(`li.lib-card[data-id="${focusedId}"]`);
@@ -7080,7 +7693,7 @@ async function loadLibraryItem(item, button) {
     renderLibrary();
 
     // The source swap is best-effort: a trace without a saved input still
-    // loads and the rail is labelled "Input for the next run".
+    // loads and the Setup picker falls back to no image.
     const loaded = await sourcePromise;
     if (state.loadedTraceId === String(item.id) && !state.image) {
       if (state.loadedSource && state.loadedSource.url && !loaded) {
@@ -7106,7 +7719,7 @@ async function loadLibraryItem(item, button) {
     } else {
       announce('Session restored onto the canvas.');
     }
-    if (window.matchMedia('(max-width: 760px)').matches) {
+    if (window.matchMedia('(max-width: 1100px)').matches) {
       setLibraryOpen(false);
     } else if (state.libraryOpen) {
       // Keep the desktop drawer open so the VIEWING badge and the rest of the
@@ -7396,7 +8009,8 @@ function measureSvgContent(root) {
   }
 }
 
-/** The crop for a download, or null to export the full canvas unchanged. */
+/** Measure the content and the padded export crop. `crop` is null when the
+    content already fills the canvas. */
 function cropExportPlan(svgText) {
   if (!dom.cropMargins || !dom.cropMargins.checked) return null;
   try {
@@ -7407,7 +8021,7 @@ function cropExportPlan(svgText) {
     const content = measureSvgContent(root);
     if (!content) return null;
     const crop = cropViewBox(content, canvas);
-    return crop ? { root, crop, canvas } : null;
+    return { root, crop, content, canvas };
   } catch {
     return null;
   }
@@ -7425,7 +8039,7 @@ function exportSvgDocument(svgText) {
   const source = String(svgText || '');
   if (!source) return { svg: '', cropped: false };
   const plan = cropExportPlan(source);
-  if (!plan) return { svg: source, cropped: false };
+  if (!plan || !plan.crop) return { svg: source, cropped: false };
   try {
     plan.root.setAttribute('viewBox', formatCropViewBox(plan.crop));
     plan.root.setAttribute('width', formatCropEdge(plan.crop.width));
@@ -7472,7 +8086,7 @@ async function downloadPng() {
     const root = plan ? plan.root : parseSvgText(sourceText);
     let outWidth = 2048;
     let outHeight = 2048;
-    if (plan) {
+    if (plan && plan.crop) {
       const longEdge = Math.max(plan.crop.width, plan.crop.height);
       const scale = 2048 / longEdge;
       outWidth = Math.max(1, Math.round(plan.crop.width * scale));
@@ -7607,10 +8221,6 @@ function focusFirstControl(root, fallback) {
   }
 }
 
-function isRailDrawer() {
-  return window.matchMedia('(max-width: 760px)').matches;
-}
-
 function isInspectorDrawer() {
   return window.matchMedia('(max-width: 1100px)').matches;
 }
@@ -7633,14 +8243,10 @@ function setPageBackgroundInert(inert) {
 }
 
 function syncDrawerA11y() {
-  const railOpen = document.body.classList.contains('rail-open');
   const inspectorOpen = document.body.classList.contains('inspector-open');
-  for (const [el, drawer, open] of [
-    [dom.rail, isRailDrawer(), railOpen],
-    [dom.inspector, isInspectorDrawer(), inspectorOpen],
-  ]) {
-    if (!el) continue;
-    const view = drawerA11yState({ drawer, open });
+  const el = dom.inspector;
+  if (el) {
+    const view = drawerA11yState({ drawer: isInspectorDrawer(), open: inspectorOpen });
     if (view.inert) {
       el.setAttribute('inert', '');
       el.setAttribute('aria-hidden', 'true');
@@ -7649,33 +8255,24 @@ function syncDrawerA11y() {
       el.removeAttribute('aria-hidden');
     }
   }
-  setPageBackgroundInert(
-    (isRailDrawer() && railOpen) || (isInspectorDrawer() && inspectorOpen),
-  );
+  setPageBackgroundInert(isInspectorDrawer() && inspectorOpen);
 }
 
 function updateScrim() {
-  const open =
-    document.body.classList.contains('inspector-open') ||
-    document.body.classList.contains('rail-open');
-  dom.scrim.hidden = !open;
+  dom.scrim.hidden = !document.body.classList.contains('inspector-open');
 }
 
 function setInspectorOpen(open, { focus = true, restoreFocus = true } = {}) {
   const next = Boolean(open);
   const wasOpen = document.body.classList.contains('inspector-open');
-  if (next) {
-    // Mutual exclusion: close the rail without bouncing focus through its
-    // toggle while the inspector is taking focus.
-    setRailOpen(false, { focus: false, restoreFocus: false });
-    setLibraryOpen(false, { restoreFocus: false });
-  }
+  if (next) setLibraryOpen(false, { restoreFocus: false });
   document.body.classList.toggle('inspector-open', next);
   if (!next && wasOpen) flushEditSave();
   dom.inspectorToggle.setAttribute('aria-expanded', String(next));
   syncInspectorToggleUI();
   syncDrawerA11y();
   updateScrim();
+  updateControls();
   if (next && focus) {
     focusFirstControl(dom.inspector, dom.inspectorToggle);
   } else if (!next && wasOpen && restoreFocus) {
@@ -7686,39 +8283,16 @@ function setInspectorOpen(open, { focus = true, restoreFocus = true } = {}) {
   }
 }
 
-function setRailOpen(open, { focus = true, restoreFocus = true } = {}) {
-  const next = Boolean(open);
-  const wasOpen = document.body.classList.contains('rail-open');
-  if (next) {
-    setInspectorOpen(false, { focus: false, restoreFocus: false });
-    setLibraryOpen(false, { restoreFocus: false });
-  }
-  document.body.classList.toggle('rail-open', next);
-  dom.railToggle.setAttribute('aria-expanded', String(next));
-  syncDrawerA11y();
-  updateScrim();
-  if (next && focus) {
-    focusFirstControl(dom.rail, dom.railToggle);
-  } else if (!next && wasOpen && restoreFocus) {
-    const active = document.activeElement;
-    if (!active || active === document.body || dom.rail.contains(active)) {
-      dom.railToggle.focus();
-    }
-  }
-}
-
 function closeDrawers() {
   const inspectorWasOpen = document.body.classList.contains('inspector-open');
-  const railWasOpen = document.body.classList.contains('rail-open');
   if (inspectorWasOpen) flushEditSave();
-  document.body.classList.remove('inspector-open', 'rail-open');
+  document.body.classList.remove('inspector-open');
   dom.inspectorToggle.setAttribute('aria-expanded', 'false');
   syncInspectorToggleUI();
-  dom.railToggle.setAttribute('aria-expanded', 'false');
   syncDrawerA11y();
   updateScrim();
-  if (railWasOpen) dom.railToggle.focus();
-  else if (inspectorWasOpen) dom.inspectorToggle.focus();
+  updateControls();
+  if (inspectorWasOpen) dom.inspectorToggle.focus();
 }
 
 /* ------------------------------------------------------------------ */
@@ -7732,7 +8306,7 @@ function bindEvents() {
     dom.fileInput.value = '';
   });
 
-  dom.dropzone.addEventListener('click', () => {
+  const pickSourceFile = () => {
     if (state.running) return;
     if (isDemoMode()) {
       toast('warn', DEMO_UPLOAD_REASON, 'Demo engine', { silent: true });
@@ -7740,7 +8314,8 @@ function bindEvents() {
       return;
     }
     dom.fileInput.click();
-  });
+  };
+  dom.chooseFileBtn?.addEventListener('click', pickSourceFile);
 
   dom.clearFile.addEventListener('click', (event) => {
     event.preventDefault();
@@ -7847,15 +8422,7 @@ function bindEvents() {
   dom.demoBtn.addEventListener('click', () => startJob({ demo: true }));
   dom.emptyDemoBtn.addEventListener('click', () => startJob({ demo: true }));
   if (dom.emptyChooseBtn) {
-    dom.emptyChooseBtn.addEventListener('click', () => {
-      if (state.running) return;
-      if (isDemoMode()) {
-        toast('warn', DEMO_UPLOAD_REASON, 'Demo engine', { silent: true });
-        announce(DEMO_UPLOAD_REASON);
-        return;
-      }
-      dom.fileInput.click();
-    });
+    dom.emptyChooseBtn.addEventListener('click', pickSourceFile);
   }
   if (dom.emptyModelsBtn) {
     dom.emptyModelsBtn.addEventListener('click', () => openModels());
@@ -7958,6 +8525,10 @@ function bindEvents() {
     event.stopPropagation();
     copyText(currentSourceText(), 'Code copied to clipboard.');
   });
+  dom.setupTab?.addEventListener('click', (event) => {
+    event.preventDefault();
+    setInspectorTab('setup');
+  });
   dom.codeTab?.addEventListener('click', (event) => {
     event.preventDefault();
     setInspectorTab('code', { reveal: true });
@@ -7972,7 +8543,7 @@ function bindEvents() {
   });
   dom.inspectorTabs?.addEventListener('keydown', (event) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-    const tabs = [dom.codeTab, dom.editTab, dom.metricsTab].filter(
+    const tabs = [dom.setupTab, dom.codeTab, dom.editTab, dom.metricsTab].filter(
       (tab) => tab && !tab.disabled,
     );
     if (!tabs.length) return;
@@ -7987,7 +8558,13 @@ function bindEvents() {
     else if (event.key === 'End') next = last;
     const tab = tabs[next];
     setInspectorTab(
-      tab === dom.editTab ? 'edit' : tab === dom.metricsTab ? 'metrics' : 'code',
+      tab === dom.setupTab
+        ? 'setup'
+        : tab === dom.editTab
+          ? 'edit'
+          : tab === dom.metricsTab
+            ? 'metrics'
+            : 'code',
       { focus: true },
     );
   });
@@ -8050,6 +8627,10 @@ function bindEvents() {
   }
   dom.libraryBtn.addEventListener('click', () => setLibraryOpen(!state.libraryOpen));
   dom.closeLibrary.addEventListener('click', () => setLibraryOpen(false));
+  dom.selectModeBtn?.addEventListener('click', () => {
+    setLibrarySelecting(!state.librarySelecting);
+  });
+  dom.bulkDeleteBtn?.addEventListener('click', bulkDeleteSelected);
   dom.library.addEventListener('keydown', (event) => {
     if (event.key !== 'Tab' || !state.libraryOpen || !libraryIsModal()) return;
     const focusables = Array.from(
@@ -8078,13 +8659,11 @@ function bindEvents() {
     });
   }
   dom.inspectorToggle.addEventListener('click', () => {
-    setInspectorOpen(!document.body.classList.contains('inspector-open'));
+    const open = document.body.classList.contains('inspector-open');
+    if (!open && state.inspectorTab !== 'setup') setInspectorTab('setup');
+    setInspectorOpen(!open);
   });
   dom.closeInspector.addEventListener('click', () => setInspectorOpen(false));
-  dom.railToggle.addEventListener('click', () => {
-    setRailOpen(!document.body.classList.contains('rail-open'));
-  });
-  dom.closeRail.addEventListener('click', () => setRailOpen(false));
   dom.scrim.addEventListener('click', closeDrawers);
 
   // Drag & drop anywhere in the studio.
@@ -8094,14 +8673,15 @@ function bindEvents() {
   };
   const clearDragState = () => {
     document.body.classList.remove('is-dragging');
-    dom.dropzone.classList.remove('is-drag');
+    if (dom.canvasDrop) dom.canvasDrop.hidden = true;
   };
 
   document.addEventListener('dragenter', (event) => {
     if (!hasFiles(event)) return;
     event.preventDefault();
+    if (state.running || isDemoMode()) return;
     document.body.classList.add('is-dragging');
-    dom.dropzone.classList.add('is-drag');
+    if (dom.canvasDrop) dom.canvasDrop.hidden = false;
   });
   document.addEventListener('dragover', (event) => {
     if (!hasFiles(event)) return;
@@ -8151,6 +8731,20 @@ function bindEvents() {
       if (canTrace()) startJob();
       return;
     }
+    if (event.key === 'Delete' || event.key === 'Backspace') {
+      if (state.libraryOpen || state.sourceTab !== 'edit') return;
+      if (state.inspectorTab !== 'code' && state.inspectorTab !== 'edit') return;
+      if (!state.editor.selection || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (
+        event.target instanceof Element &&
+        event.target.closest('input, textarea, select, [contenteditable="true"], .cm-editor')
+      ) {
+        return;
+      }
+      event.preventDefault();
+      deleteSelectedLayer();
+      return;
+    }
     if (event.key === 'Escape') {
       // A native dialog owns Escape; do not also close the sheet/drawer behind it.
       if (document.querySelector('dialog[open]')) return;
@@ -8162,7 +8756,7 @@ function bindEvents() {
       }
       if (state.libraryOpen) {
         setLibraryOpen(false);
-      } else if (document.body.classList.contains('rail-open') || document.body.classList.contains('inspector-open')) {
+      } else if (document.body.classList.contains('inspector-open')) {
         closeDrawers();
       } else if (state.running && !state.cancelRequested) {
         event.preventDefault();
@@ -8175,11 +8769,7 @@ function bindEvents() {
   // but focus can still fall to <body> after the last control; cycle instead.
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Tab') return;
-    const openDrawer = document.body.classList.contains('rail-open')
-      ? dom.rail
-      : document.body.classList.contains('inspector-open')
-        ? dom.inspector
-        : null;
+    const openDrawer = document.body.classList.contains('inspector-open') ? dom.inspector : null;
     if (!openDrawer) return;
     const items = Array.from(
       openDrawer.querySelectorAll(
@@ -8203,23 +8793,17 @@ function bindEvents() {
   });
 
   const narrowInspector = window.matchMedia('(max-width: 1100px)');
-  const narrowRail = window.matchMedia('(max-width: 760px)');
   const onViewportChange = () => {
     if (!narrowInspector.matches) {
       document.body.classList.remove('inspector-open');
       dom.inspectorToggle.setAttribute('aria-expanded', 'false');
     }
     syncInspectorToggleUI();
-    if (!narrowRail.matches) {
-      document.body.classList.remove('rail-open');
-      dom.railToggle.setAttribute('aria-expanded', 'false');
-    }
     syncDrawerA11y();
     updateScrim();
   };
   if (narrowInspector.addEventListener) {
     narrowInspector.addEventListener('change', onViewportChange);
-    narrowRail.addEventListener('change', onViewportChange);
   }
 
   document.addEventListener('visibilitychange', () => {
