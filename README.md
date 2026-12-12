@@ -1,4 +1,4 @@
-![Vixel Studio](docs/assets/vixel-studio-lockup.svg)
+![Vixel Studio](docs/assets/vixel-studio-lockup-dark.svg)
 
 Drop an image and watch the Unlimited-SVG model draw it as an editable SVG, stroke by stroke. It runs locally on Apple Silicon with MLX, and the app can download and convert models to MLX.
 
