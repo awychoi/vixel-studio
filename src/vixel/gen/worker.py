@@ -628,6 +628,11 @@ class GeneratorService:
                 # one set of weights is resident during the switch.
                 self.backend = new_backend
             del old_backend
+            # The tokenizer cache holds a strong reference per checkpoint; a
+            # switch must not retain every tokenizer ever loaded.
+            from .mlx_backend import clear_byte_token_cache
+
+            clear_byte_token_cache()
             _clear_mlx_cache()
             new_backend.load()
             if not new_backend.ready():
@@ -683,6 +688,7 @@ class GeneratorService:
         gen_started = started
 
         scanner = SvgScanner(max_points_per_path=self.settings.max_path_points)
+        warn_seen = 0
         deltas: list[str] = []
         warnings: list[str] = []
         seen_warnings: set[str] = set()
@@ -931,7 +937,10 @@ class GeneratorService:
                             ops = scanner.feed(text)
                             if ops:
                                 pending_ops.extend(ops)
-                            note_warnings(scanner.warnings, evidence=True)
+                            new_warnings = scanner.warnings_since(warn_seen)
+                            if new_warnings:
+                                warn_seen += len(new_warnings)
+                                note_warnings(new_warnings, evidence=True)
                         tokens += chunk_tokens
 
                         # A stall is weaker evidence than a detected loop: only
@@ -1022,6 +1031,7 @@ class GeneratorService:
                     scanner = SvgScanner(
                         max_points_per_path=self.settings.max_path_points
                     )
+                    warn_seen = 0
                     deltas.clear()
                     tokens = 0
                     raw_bytes = 0
@@ -1074,7 +1084,10 @@ class GeneratorService:
             finish_ops = scanner.finish()
             if finish_ops:
                 pending_ops.extend(finish_ops)
-            note_warnings(scanner.warnings, evidence=True)
+            new_warnings = scanner.warnings_since(warn_seen)
+            if new_warnings:
+                warn_seen += len(new_warnings)
+                note_warnings(new_warnings, evidence=True)
             flush()
 
             if cancelled:

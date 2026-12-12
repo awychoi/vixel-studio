@@ -104,6 +104,11 @@ _BYTE_DECODER = _build_byte_decoder()
 _BYTE_TOKEN_TABLES: dict[int, tuple[Any, list[bytes | None]]] = {}
 
 
+def clear_byte_token_cache() -> None:
+    """Drop cached tokenizer tables (call when a model is switched away)."""
+    _BYTE_TOKEN_TABLES.clear()
+
+
 def _byte_level_token_table(tokenizer: Any) -> list[bytes | None] | None:
     """Return ``id -> token bytes`` for a plain byte-level tokenizer, else None.
 
@@ -111,6 +116,13 @@ def _byte_level_token_table(tokenizer: Any) -> list[bytes | None] | None:
     composite decoders need their own normalisation rules, so they keep using
     the window decoder below.
     """
+    # Cache hit first: ``tokenizer.vocab`` rebuilds a 128k-entry dict and cost
+    # ~40 ms per job even when the table was already built.
+    key = id(tokenizer)
+    cached = _BYTE_TOKEN_TABLES.get(key)
+    if cached is not None and cached[0] is tokenizer:
+        return cached[1]
+
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None:
         backend = getattr(tokenizer, "_tokenizer", None)
@@ -125,11 +137,6 @@ def _byte_level_token_table(tokenizer: Any) -> list[bytes | None] | None:
     convert = getattr(tokenizer, "convert_ids_to_tokens", None)
     if not isinstance(vocab, dict) or not callable(convert):
         return None
-
-    key = id(tokenizer)
-    cached = _BYTE_TOKEN_TABLES.get(key)
-    if cached is not None and cached[0] is tokenizer:
-        return cached[1]
 
     try:
         max_id = max((int(value) for value in vocab.values()), default=-1)

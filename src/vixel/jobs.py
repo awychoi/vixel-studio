@@ -81,6 +81,10 @@ class Library:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        # Resolve once: count/list/get used to call root.resolve() per entry.
+        self._root = self.root.resolve()
+        # id -> (meta mtime_ns, meta size, svg mtime_ns) for the last valid get().
+        self._valid: dict[str, tuple[int, int, int]] = {}
 
     def new_id(self) -> str:
         return uuid.uuid4().hex[:12]
@@ -95,8 +99,7 @@ class Library:
         if raw.is_symlink():
             raise ValueError("invalid library id")
         path = raw.resolve()
-        root = self.root.resolve()
-        if path == root or root not in path.parents:
+        if path == self._root or self._root not in path.parents:
             raise ValueError("invalid library id")
         return path
 
@@ -413,17 +416,44 @@ class Library:
         return removed
 
     def count(self) -> int:
-        """Number of entries that ``list`` would return (never includes junk)."""
+        """Number of entries that ``list`` would return (never includes junk).
+
+        Health polls this every few seconds. A full ``get()`` per entry reads and
+        parses every ``meta.json``; cache the validated set by the (mtime, size)
+        signature of the two files that decide visibility and only re-validate
+        entries that changed. Corrupt/missing meta still drops the entry.
+        """
         if not self.root.is_dir():
+            self._valid.clear()
             return 0
         try:
             children = list(self.root.iterdir())
         except OSError:  # pragma: no cover - unreadable library directory
             return 0
         total = 0
+        seen: set[str] = set()
         for child in children:
             if not child.is_dir() or not ID_RE.match(child.name):
                 continue
-            if self.get(child.name) is not None:
+            if child.is_symlink():
+                continue
+            try:
+                meta = (child / "meta.json").stat()
+                svg = (child / "svg.svg").stat()
+            except OSError:
+                self._valid.pop(child.name, None)
+                continue
+            signature = (meta.st_mtime_ns, meta.st_size, svg.st_mtime_ns)
+            seen.add(child.name)
+            if self._valid.get(child.name) == signature:
                 total += 1
+                continue
+            # Only a new or changed entry pays the full validation.
+            if self.get(child.name) is not None:
+                self._valid[child.name] = signature
+                total += 1
+            else:
+                self._valid.pop(child.name, None)
+        for stale in set(self._valid) - seen:
+            self._valid.pop(stale, None)
         return total

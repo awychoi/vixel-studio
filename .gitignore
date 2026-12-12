@@ -18,6 +18,13 @@ node_modules/
 # local archive of tests, planning, and review material
 .archive/
 favicon.svg
+
+# local test suites, kept out of the public tree
+tests/
+tools/web*.test.mjs
+web/selftest.html
 # local npm caches for the editor build (runtime uses web/vendor)
 .npm-cache/
 .npm-logs/
+
+/AGENTS.md

@@ -15,9 +15,16 @@
 <div class="sr-only" id="announcer" role="status" aria-live="polite"></div>
 
 <header class="topbar">
-  <div class="brand">
-    <img class="brand-lockup" src="/static/assets/vixel-studio-lockup.svg" width="240" height="64" alt="Vixel Studio">
-    <img class="brand-icon" src="/static/assets/vixel-studio-icon.svg" width="56" height="56" alt="Vixel Studio">
+  <div class="top-left">
+    <button type="button" class="icon-btn panel-toggle" id="railCollapseBtn" aria-label="Hide setup" title="Hide setup" aria-pressed="false" aria-controls="rail">
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2.4" y="3" width="11.2" height="10" rx="1.3"></rect><path d="M6 3v10" stroke-linecap="round"></path></svg>
+    </button>
+    <div class="brand">
+      <img class="brand-lockup" src="/static/assets/vixel-studio-lockup.svg" width="240" height="64" alt="Vixel Studio">
+      <img class="brand-icon" src="/static/assets/vixel-studio-icon.svg" width="56" height="56" alt="Vixel Studio">
+    </div>
+    <label class="sr-only" for="sessionName">Session name</label>
+    <input class="session-title-input" id="sessionName" type="text" maxlength="120" placeholder="Untitled session" autocomplete="off" spellcheck="false" aria-label="Session name" title="Rename this session — Enter to save">
   </div>
 
   <div class="status-cluster">
@@ -28,14 +35,6 @@
   </div>
 
   <div class="top-actions">
-    <div class="layout-toggles">
-      <button type="button" class="icon-btn" id="railCollapseBtn" aria-label="Hide setup" title="Hide setup" aria-pressed="false">
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2.4" y="3" width="11.2" height="10" rx="1.3"></rect><path d="M6 3v10" stroke-linecap="round"></path></svg>
-      </button>
-      <button type="button" class="icon-btn" id="inspectorCollapseBtn" aria-label="Hide inspector" title="Hide inspector" aria-pressed="false">
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2.4" y="3" width="11.2" height="10" rx="1.3"></rect><path d="M10 3v10" stroke-linecap="round"></path></svg>
-      </button>
-    </div>
     <span class="backend-chip" id="backendChip" title="Inference backend">
       <span class="backend-dot" aria-hidden="true"></span>
       <span id="backendLabel">Checking</span>
@@ -56,6 +55,9 @@
       <span>Sessions</span>
       <span class="count-pill" id="libraryCount" aria-label="session count">0</span>
     </button>
+    <button type="button" class="icon-btn panel-toggle" id="inspectorCollapseBtn" aria-label="Hide inspector" title="Hide inspector" aria-pressed="false" aria-controls="inspector">
+      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2.4" y="3" width="11.2" height="10" rx="1.3"></rect><path d="M10 3v10" stroke-linecap="round"></path></svg>
+    </button>
   </div>
 </header>
 
@@ -71,7 +73,7 @@
       <section class="rail-section">
         <div class="section-heading">
           <span class="eyebrow">Source image</span>
-          <span class="micro" id="imageHint">PNG · JPG · HEIC · AVIF · WEBP</span>
+          <span class="micro" id="imageHint">Ready</span>
         </div>
         <div class="drop-shell">
           <button type="button" class="dropzone" id="dropzone" aria-label="Choose an image to trace" aria-describedby="previewError">
@@ -104,7 +106,7 @@
           <input type="file" id="fileInput" accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff,.heic,.heif,.avif" hidden>
         </div>
         <div class="image-error" id="previewError" role="alert" hidden></div>
-        <p class="rail-note subtle" id="imageNote">2048² model input · EXIF handled locally · HEIC &amp; AVIF supported</p>
+        <p class="rail-note subtle" id="imageNote">2048² model input · EXIF handled locally</p>
         <p class="rail-note subtle" id="sourceFitNote" hidden>Letterboxed to 2048².</p>
         <p class="rail-alpha" id="alphaNote" hidden>Transparent areas are flattened onto white before tracing.</p>
                 <div class="rail-notice" id="railNotice" role="status" aria-live="polite" hidden></div>
@@ -146,60 +148,42 @@
             <svg viewBox="0 0 12 8" width="10" height="7" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
           </div>
           <input type="number" id="customTokens" class="text-input token-input" inputmode="numeric" min="256" max="30000" step="1" placeholder="256–30000" aria-label="Custom max tokens (256 to 30000)" aria-describedby="maxTokensHint" hidden>
+          <p class="hint sr-only" id="maxTokensHint">Cap on generated tokens; shorter outputs may still be valid.</p>
         </div>
 
         <p class="hint generation-note" id="generationNote" hidden></p>
 
-        <div class="control">
-          <div class="control-label">
-            <label for="seed">Seed</label>
-            <span class="optional">optional</span>
+        <details class="advanced" id="advancedSettings">
+          <summary class="advanced-summary">
+            <span>Advanced</span>
+            <svg viewBox="0 0 12 8" width="9" height="6" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+          </summary>
+          <div class="advanced-body">
+            <div class="control">
+              <div class="control-label">
+                <label for="seed">Seed</label>
+                <span class="optional">optional</span>
+              </div>
+              <input type="number" id="seed" class="text-input" inputmode="numeric" min="0" step="1" placeholder="random each run" autocomplete="off">
+            </div>
+            <p class="rail-note subtle">Input is letterboxed to the 2048² model canvas.</p>
           </div>
-          <input type="number" id="seed" class="text-input" inputmode="numeric" min="0" step="1" placeholder="random each run" autocomplete="off">
-        </div>
-
-        <div class="control">
-          <div class="control-label">
-            <label for="sessionName">Session name</label>
-            <span class="optional">optional</span>
-          </div>
-          <input type="text" id="sessionName" class="text-input session-name-input" maxlength="120" placeholder="auto — name this session" autocomplete="off">
-        </div>
+        </details>
       </section>
     </div>
 
     <div class="rail-actions">
       <p class="gate-notice" id="gateNotice" role="status" aria-live="polite" hidden>Converting a model — tracing resumes after</p>
-      <button type="button" class="btn btn-cancel" id="cancelBtn" hidden>
-        <span class="cancel-square" aria-hidden="true"></span>
-        <span id="cancelLabel">Cancel trace</span>
-      </button>
-      <button type="button" class="btn btn-primary" id="traceBtn" disabled>
-        <svg viewBox="0 0 18 18" width="15" height="15" fill="none" aria-hidden="true">
-          <path d="M9 1.8v3.2M9 13v3.2M1.8 9H5M13 9h3.2M3.9 3.9l2.2 2.2M11.9 11.9l2.2 2.2M14.1 3.9l-2.2 2.2M6.1 11.9l-2.2 2.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"></path>
-          <circle cx="9" cy="9" r="2.3" stroke="currentColor" stroke-width="1.3"></circle>
-        </svg>
+      <button type="button" class="btn btn-primary trace-cta" id="traceBtn" disabled>
         <span id="traceLabel">Trace image</span>
-        <kbd class="btn-kbd">⌘↵</kbd>
+        <kbd class="btn-kbd" id="traceKbd">⌘↵</kbd>
       </button>
     </div>
   </aside>
 
   <section class="center" aria-label="Live canvas">
     <h1 class="sr-only">Vixel Studio live SVG trace canvas</h1>
-    <div class="stage" id="stage" tabindex="-1" aria-busy="false">
-      <div class="stage-meta stage-meta-left">
-        <span class="meta-phase" id="phaseLabel">Idle</span>
-        <span class="meta-sep" aria-hidden="true"></span>
-        <span class="meta-time" id="elapsedLabel">0:00.0</span>
-        <span class="engine-badge" id="engineBadge" hidden>DEMO ENGINE</span>
-      </div>
-      <div class="stage-meta stage-meta-right">
-        <span id="tokenLabel">0 tok</span>
-        <span class="meta-sep" aria-hidden="true"></span>
-        <span class="meta-dim" id="tpsLabel">— tok/s</span>
-      </div>
-
+    <div class="stage" id="stage" role="region" aria-label="Live canvas" tabindex="-1" aria-busy="false">
       <div class="paper-wrap">
         <div class="paper" id="paper">
           <div class="paper-grid" aria-hidden="true"></div>
@@ -250,11 +234,9 @@
               <span>Try the demo</span>
               <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M3 8h9m-3.5-3.5L12 8l-3.5 3.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
             </button>
-          </div>
-
-          <div class="tracing-tag" id="tracingTag" hidden>
-            <span class="pulse-dot" aria-hidden="true"></span>
-            <span id="tracingText">tracing</span>
+            <button type="button" class="text-link empty-setup" id="emptyModelsBtn" hidden>
+              <span>Set up a local model</span>
+            </button>
           </div>
 
           <div class="preview-held" id="previewHeld" hidden>
@@ -266,7 +248,15 @@
           <div class="compare-tag compare-tag-a" id="compareTagA" hidden aria-hidden="true"></div>
           <div class="compare-tag compare-tag-b" id="compareTagB" hidden aria-hidden="true"></div>
           <div class="compare-split" id="compareSplit" hidden role="slider" aria-label="Comparison split" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
-            <span class="compare-grip" aria-hidden="true"></span>
+            <span class="compare-grip" aria-hidden="true"><span class="compare-grip-arrows" aria-hidden="true">⇄</span></span>
+          </div>
+
+          <div class="crop-overlay" id="cropOverlay" hidden aria-hidden="true">
+            <span class="crop-mask crop-mask-top"></span>
+            <span class="crop-mask crop-mask-right"></span>
+            <span class="crop-mask crop-mask-bottom"></span>
+            <span class="crop-mask crop-mask-left"></span>
+            <span class="crop-frame"><span class="crop-label">EXPORT FRAME</span></span>
           </div>
 
           <div class="edit-selection" id="editSelection" hidden aria-hidden="true">
@@ -289,45 +279,55 @@
         <span class="foot-badge" id="truncationBadge" hidden>TRUNCATED</span>
         <span class="sr-only" id="validityHelp">“Valid SVG” means the file is well-formed XML, not that it faithfully matches the source image.</span>
       </div>
-        <div class="stage-tools">
-          <div class="compare-wrap">
-            <button type="button" class="btn btn-tool" id="compareBtn" aria-expanded="false" title="Compare two sources">Compare</button>
-            <div class="compare-menu" id="compareMenu" hidden role="group" aria-label="Compare sources">
-              <button type="button" class="compare-source" data-source="image" aria-pressed="false">Image</button>
-              <button type="button" class="compare-source" data-source="draw" aria-pressed="false">Draw</button>
-              <button type="button" class="compare-source" data-source="svg" aria-pressed="false">SVG</button>
-              <button type="button" class="compare-source" data-source="edit" aria-pressed="false">Edit</button>
-              <span class="compare-sep" aria-hidden="true"></span>
-              <button type="button" class="compare-source compare-off" data-source="none">Off</button>
-            </div>
-          </div>
-          <div class="zoom-controls" role="group" aria-label="Canvas zoom">
-            <button type="button" class="icon-btn zoom-btn" id="zoomOutBtn" aria-label="Zoom out" title="Zoom out">−</button>
-            <button type="button" class="btn btn-tool zoom-value" id="zoomFitBtn" aria-label="Fit canvas" title="Fit canvas">100%</button>
-            <button type="button" class="icon-btn zoom-btn" id="zoomInBtn" aria-label="Zoom in" title="Zoom in">+</button>
+      <div class="stage-tools">
+        <div class="segmented view-modes" id="viewModeGroup" role="group" aria-label="Canvas view">
+          <button type="button" data-mode="svg" id="viewSvgBtn" aria-pressed="true" title="Show the SVG">SVG</button>
+          <button type="button" data-mode="split" id="viewSplitBtn" aria-pressed="false" title="Compare the SVG with its source">Split</button>
+          <button type="button" data-mode="source" id="viewSourceBtn" aria-pressed="false" title="Show the source image">Source</button>
+        </div>
+        <div class="compare-wrap" id="comparePairWrap" hidden>
+          <button type="button" class="btn btn-tool" id="compareBtn" aria-expanded="false" aria-controls="compareMenu" title="Choose which sources the split compares">Pair</button>
+          <div class="compare-menu" id="compareMenu" hidden role="group" aria-label="Compare sources">
+            <button type="button" class="compare-source" data-source="image" aria-pressed="false">Image</button>
+            <button type="button" class="compare-source" data-source="draw" aria-pressed="false">Draw</button>
+            <button type="button" class="compare-source" data-source="svg" aria-pressed="false">SVG</button>
+            <button type="button" class="compare-source" data-source="edit" aria-pressed="false">Edit</button>
+            <span class="compare-sep" aria-hidden="true"></span>
+            <button type="button" class="compare-source compare-off" data-source="none">Off</button>
           </div>
         </div>
+        <div class="zoom-controls" role="group" aria-label="Canvas zoom">
+          <button type="button" class="icon-btn zoom-btn" id="zoomOutBtn" aria-label="Zoom out" title="Zoom out">−</button>
+          <button type="button" class="btn btn-tool zoom-value" id="zoomFitBtn" aria-label="Fit canvas" title="Fit canvas">100%</button>
+          <button type="button" class="icon-btn zoom-btn" id="zoomInBtn" aria-label="Zoom in" title="Zoom in">+</button>
+        </div>
+      </div>
       <div class="foot-actions">
         <button type="button" class="btn btn-cancel stage-cancel" id="stageCancelBtn" aria-label="Cancel trace" hidden>
           <span class="cancel-square" aria-hidden="true"></span>
           <span>Cancel</span>
         </button>
-        <label class="crop-toggle" title="Crop empty margins when exporting">
-          <input type="checkbox" id="cropMargins" aria-label="Crop empty margins when exporting" checked>
-          <span>Crop</span>
-        </label>
-        <button type="button" class="btn btn-tool" id="downloadSvgBtn" aria-label="Download SVG" disabled>
-          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><path d="M8 2.5v7m0 0L5.2 6.7M8 9.5l2.8-2.8M2.8 11.5v1.2c0 .5.4.8.8.8h8.8c.4 0 .8-.3.8-.8v-1.2" stroke-linecap="round" stroke-linejoin="round"></path></svg>
-          SVG
-        </button>
-        <button type="button" class="btn btn-tool" id="downloadPngBtn" aria-label="Download PNG" disabled>
-          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="2.3" y="2.8" width="11.4" height="10.4" rx="1.3"></rect><path d="M2.8 10.5 6 7.4l2.4 2.2 1.7-1.4 2.9 2.4" stroke-linecap="round" stroke-linejoin="round"></path><circle cx="6" cy="5.6" r=".9"></circle></svg>
-          PNG
-        </button>
-        <button type="button" class="btn btn-tool" id="copyBtn" aria-label="Copy SVG" disabled>
-          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"></rect><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke-linecap="round"></path></svg>
-          Copy
-        </button>
+        <div class="export-group">
+          <label class="crop-toggle" title="Trim the empty margins when exporting">
+            <input type="checkbox" id="cropMargins" aria-label="Crop empty margins when exporting" checked>
+            <span class="crop-toggle-face">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><path d="M4.5 2.5v9h9M2.5 4.5h9v9" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+              <span>Crop</span>
+            </span>
+          </label>
+          <button type="button" class="btn btn-tool" id="copyBtn" aria-label="Copy SVG" disabled>
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"></rect><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke-linecap="round"></path></svg>
+            <span>Copy</span>
+          </button>
+          <button type="button" class="btn btn-tool" id="downloadPngBtn" aria-label="Download PNG" disabled>
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="2.3" y="2.8" width="11.4" height="10.4" rx="1.3"></rect><path d="M2.8 10.5 6 7.4l2.4 2.2 1.7-1.4 2.9 2.4" stroke-linecap="round" stroke-linejoin="round"></path><circle cx="6" cy="5.6" r=".9"></circle></svg>
+            <span>↓ PNG</span>
+          </button>
+          <button type="button" class="btn btn-tool btn-export-primary" id="downloadSvgBtn" aria-label="Download SVG" disabled>
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><path d="M8 2.5v7m0 0L5.2 6.7M8 9.5l2.8-2.8M2.8 11.5v1.2c0 .5.4.8.8.8h8.8c.4 0 .8-.3.8-.8v-1.2" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+            <span>↓ SVG</span>
+          </button>
+        </div>
         <span class="foot-sep" aria-hidden="true"></span>
         <button type="button" class="btn btn-tool only-mobile" id="railToggle" aria-expanded="false" aria-controls="rail" aria-label="Image setup">Image</button>
         <button type="button" class="btn btn-tool only-narrow" id="inspectorToggle" aria-expanded="false" aria-controls="inspector" aria-label="Inspector">
@@ -340,154 +340,177 @@
 
   <aside class="inspector" id="inspector" aria-label="Inspector">
     <div class="inspector-head">
-      <div class="inspector-title">
-        <span class="eyebrow">Inspector</span>
+      <div class="inspector-tabs" id="inspectorTabs" role="tablist" aria-label="Inspector view">
+        <button type="button" class="inspector-tab is-active" id="codeTab" role="tab" aria-selected="true" aria-controls="inspectorBody" tabindex="0">Code</button>
+        <button type="button" class="inspector-tab" id="editTab" role="tab" aria-selected="false" aria-controls="inspectorBody" tabindex="-1" title="Edit — changes save to the session">
+          <span>Edit</span>
+          <span class="edited-dot" id="editedDot" aria-hidden="true" hidden></span>
+          <span class="sr-only" id="editedSr" hidden>Edited copy saved to this session.</span>
+        </button>
+        <button type="button" class="inspector-tab" id="metricsTab" role="tab" aria-selected="false" aria-controls="inspectorBody" tabindex="-1">
+          <span>Metrics</span>
+          <span class="tab-badge" id="metricsBadge" hidden aria-hidden="true"></span>
+        </button>
       </div>
+      <span class="inspector-size" id="svgSizeLabel" title="Final SVG document size">—</span>
       <button type="button" class="icon-btn inspector-close" id="closeInspector" aria-label="Close inspector">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8" stroke-linecap="round"></path></svg>
       </button>
     </div>
 
-    <div class="inspector-scroll">
-      <section class="inspector-section source-section">
-        <details class="source-details" id="sourceDetails" open>
-          <summary class="source-summary" aria-label="Code and drawing">
-            <span class="summary-chevron" aria-hidden="true">
-              <svg viewBox="0 0 12 8" width="9" height="6" fill="none" stroke="currentColor" stroke-width="1.3"><path d="m1 1.5 5 5 5-5" stroke-linecap="round" stroke-linejoin="round"></path></svg>
-            </span>
-            <div class="source-tabs" id="sourceTabs" role="tablist" aria-label="Code view">
-              <button type="button" class="source-tab" id="traceTab" role="tab" title="Draw — raw model output" aria-selected="false" aria-controls="sourcePane" tabindex="-1" hidden>
-                <span>Draw</span>
-                <span class="live-dot" id="liveDot" aria-hidden="true" hidden></span>
-              </button>
-              <button type="button" class="source-tab is-active" id="svgTab" role="tab" title="SVG — the saved document" aria-selected="true" aria-controls="sourcePane" tabindex="0">
-                <span>SVG</span>
-                <span class="svg-ready" id="svgReady" aria-hidden="true" hidden>
-                  <svg viewBox="0 0 12 12" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m2.2 6.3 2.4 2.4 5-5.4" stroke-linecap="round" stroke-linejoin="round"></path></svg>
-                </span>
-              </button>
-              <button type="button" class="source-tab" id="editTab" role="tab" title="Edit — changes save to the session" aria-selected="false" aria-controls="sourcePane" tabindex="-1">
-                <span>Edit</span>
-                <span class="edited-dot" id="editedDot" aria-hidden="true" hidden></span>
-                <span class="sr-only" id="editedSr" hidden>Edited copy saved to this session.</span>
-              </button>
+    <div class="live-strip" role="group" aria-label="Live trace telemetry">
+      <div class="live-stat">
+        <span class="live-stat-label">Tokens</span>
+        <span class="live-stat-value" id="liveTokens">0</span>
+      </div>
+      <div class="live-stat">
+        <span class="live-stat-label">Speed</span>
+        <span class="live-stat-value" id="liveSpeed">—</span>
+      </div>
+      <div class="live-stat">
+        <span class="live-stat-label">Elements</span>
+        <span class="live-stat-value" id="liveElements">0</span>
+      </div>
+    </div>
+
+    <div class="inspector-body" id="inspectorBody" role="tabpanel" aria-labelledby="codeTab">
+      <div class="source-panel" id="sourcePanel">
+        <div class="source-toolbar" id="sourceToolbar">
+          <div class="source-tabs" id="sourceTabs" role="tablist" aria-label="Code view">
+            <button type="button" class="source-tab" id="traceTab" role="tab" title="Draw — raw model output" aria-selected="false" aria-controls="sourcePane" tabindex="-1" hidden>
+              <span>Draw</span>
+              <span class="live-dot" id="liveDot" aria-hidden="true" hidden></span>
+            </button>
+            <button type="button" class="source-tab is-active" id="svgTab" role="tab" title="SVG — the saved document" aria-selected="true" aria-controls="sourcePane" tabindex="0">
+              <span>SVG</span>
+              <span class="svg-ready" id="svgReady" aria-hidden="true" hidden>
+                <svg viewBox="0 0 12 12" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m2.2 6.3 2.4 2.4 5-5.4" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+              </span>
+            </button>
+          </div>
+          <span class="trace-attempt" id="traceAttempt" hidden></span>
+          <span class="summary-meta" id="sourceMeta">0 chars</span>
+          <span class="summary-spacer"></span>
+          <div class="replay-controls" id="replayControls" hidden>
+            <button type="button" class="icon-btn replay-play" id="replayPlayBtn" aria-label="Replay drawing" title="Replay drawing" disabled>
+              <svg class="icon-play" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M5.5 3.4v9.2L12.6 8 5.5 3.4Z"></path></svg>
+              <svg class="icon-stop" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="4.4" y="4.4" width="7.2" height="7.2" rx="1"></rect></svg>
+            </button>
+            <div class="replay-speeds" id="replaySpeeds" role="group" aria-label="Replay speed">
+              <button type="button" class="replay-speed" data-speed="1" aria-pressed="true" title="Replay at 1×">1×</button>
+              <button type="button" class="replay-speed" data-speed="2" aria-pressed="false" title="Replay at 2×">2×</button>
+              <button type="button" class="replay-speed" data-speed="4" aria-pressed="false" title="Replay at 4×">4×</button>
             </div>
-            <span class="trace-attempt" id="traceAttempt" hidden></span>
-            <span class="summary-meta" id="sourceMeta">0 chars</span>
-            <span class="summary-spacer"></span>
-            <div class="replay-controls" id="replayControls" hidden>
-              <button type="button" class="icon-btn replay-play" id="replayPlayBtn" aria-label="Replay drawing" title="Replay drawing" disabled>
-                <svg class="icon-play" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M5.5 3.4v9.2L12.6 8 5.5 3.4Z"></path></svg>
-                <svg class="icon-stop" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><rect x="4.4" y="4.4" width="7.2" height="7.2" rx="1"></rect></svg>
-              </button>
-              <div class="replay-speeds" id="replaySpeeds" role="group" aria-label="Replay speed">
-                <button type="button" class="replay-speed" data-speed="1" aria-pressed="true" title="Replay at 1×">1×</button>
-                <button type="button" class="replay-speed" data-speed="2" aria-pressed="false" title="Replay at 2×">2×</button>
-                <button type="button" class="replay-speed" data-speed="4" aria-pressed="false" title="Replay at 4×">4×</button>
+          </div>
+          <div class="source-actions" id="sourceActions">
+            <button type="button" class="icon-btn copy-source" id="copySourceBtn" aria-label="Copy code" title="Copy code" disabled>
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"></rect><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke-linecap="round"></path></svg>
+            </button>
+          </div>
+        </div>
+        <p class="edit-banner" id="editBanner" hidden>
+          <span class="edit-banner-dot" aria-hidden="true"></span>
+          <span>Editing the saved copy · changes save automatically</span>
+        </p>
+        <div class="source-pane" id="sourcePane" role="tabpanel" aria-labelledby="svgTab">
+          <pre class="source-pre" id="sourceScroll" tabindex="0" aria-label="Raw model stream"><code id="codePane"></code></pre>
+          <div class="editor-wrap" id="editorWrap" hidden>
+            <p class="editor-sanitize" id="editorSanitize" hidden></p>
+            <div class="editor-error" id="editorError" role="group" hidden>
+              <span class="editor-error-mark" aria-hidden="true">!</span>
+              <span class="editor-error-text" id="editorErrorText"></span>
+              <button type="button" class="btn btn-tool editor-jump" id="editorJumpBtn">Jump</button>
+            </div>
+            <div class="editor-host" id="editorHost"></div>
+            <div class="editor-status" id="editorStatus">
+              <span class="editor-state"><span class="editor-state-dot" id="editorStateDot" aria-hidden="true"></span><span id="editorValid">Valid</span></span>
+              <span class="editor-meta" id="editorMeta"></span>
+              <span class="editor-actions">
+                <button type="button" class="icon-btn editor-undo" id="editorUndoBtn" aria-label="Undo" title="Undo" disabled>
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M6 4 3 7l3 3M3.5 7H10a3.5 3.5 0 0 1 0 7H8" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+                </button>
+                <button type="button" class="icon-btn editor-redo" id="editorRedoBtn" aria-label="Redo" title="Redo" disabled>
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m10 4 3 3-3 3M12.5 7H6a3.5 3.5 0 0 0 0 7h2" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+                </button>
+                <button type="button" class="btn btn-tool editor-reset" id="editorResetBtn" title="Reset to the SVG tab" hidden>Reset</button>
+              </span>
+            </div>
+          </div>
+        </div>
+        <p class="sr-only" id="sourceEditHelp">SVG source. Edits save to this session.</p>
+      </div>
+
+      <div class="metrics-panel" id="metricsPanel" hidden>
+        <div class="metrics-scroll">
+          <section class="inspector-section">
+            <div class="section-row">
+              <h2 class="inspect-heading">Trace</h2>
+              <span class="inspect-meta" id="jobIdLabel">no job yet</span>
+            </div>
+            <div class="stat-grid">
+              <div class="stat">
+                <span class="stat-label">TTFT</span>
+                <span class="stat-value" id="statTtft">—</span>
+              </div>
+              <div class="stat">
+                <span class="stat-label">Total</span>
+                <span class="stat-value" id="statTotal">—</span>
+              </div>
+              <div class="stat">
+                <span class="stat-label">Chars</span>
+                <span class="stat-value" id="statChars">0</span>
+              </div>
+              <div class="stat">
+                <span class="stat-label">Attempts</span>
+                <span class="stat-value" id="statAttempts">1</span>
               </div>
             </div>
-            <div class="source-actions" id="sourceActions">
-              <button type="button" class="icon-btn copy-source" id="copySourceBtn" aria-label="Copy code" title="Copy code" disabled>
-                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"></rect><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke-linecap="round"></path></svg>
-              </button>
+            <div class="stat-foot">
+              <span id="statBackend" title="Checkpoint that produced this trace">backend · —</span>
+              <span id="statBytes">0 B</span>
             </div>
-          </summary>
-          <div class="source-pane" id="sourcePane" role="tabpanel" aria-labelledby="svgTab">
-            <pre class="source-pre" id="sourceScroll" tabindex="0" aria-label="Raw model stream"><code id="codePane"></code></pre>
-            <div class="editor-wrap" id="editorWrap" hidden>
-              <p class="editor-sanitize" id="editorSanitize" hidden></p>
-              <div class="editor-error" id="editorError" role="group" hidden>
-                <span class="editor-error-mark" aria-hidden="true">!</span>
-                <span class="editor-error-text" id="editorErrorText"></span>
-                <button type="button" class="btn btn-tool editor-jump" id="editorJumpBtn">Jump</button>
-              </div>
-              <div class="editor-host" id="editorHost"></div>
-              <div class="editor-status" id="editorStatus">
-                <span class="editor-state"><span class="editor-state-dot" id="editorStateDot" aria-hidden="true"></span><span id="editorValid">Valid</span></span>
-                <span class="editor-meta" id="editorMeta"></span>
-                <span class="editor-actions">
-                  <button type="button" class="icon-btn editor-undo" id="editorUndoBtn" aria-label="Undo" title="Undo" disabled>
-                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M6 4 3 7l3 3M3.5 7H10a3.5 3.5 0 0 1 0 7H8" stroke-linecap="round" stroke-linejoin="round"></path></svg>
-                  </button>
-                  <button type="button" class="icon-btn editor-redo" id="editorRedoBtn" aria-label="Redo" title="Redo" disabled>
-                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="m10 4 3 3-3 3M12.5 7H6a3.5 3.5 0 0 0 0 7h2" stroke-linecap="round" stroke-linejoin="round"></path></svg>
-                  </button>
-                  <button type="button" class="btn btn-tool editor-reset" id="editorResetBtn" title="Reset to the SVG tab" hidden>Reset</button>
-                </span>
-              </div>
+            <p class="session-meta" id="sessionMeta" hidden></p>
+            <p class="inspect-note" id="truncationNote" hidden>Partial output — the model stopped before closing the SVG</p>
+          </section>
+
+          <section class="inspector-section">
+            <div class="section-row">
+              <h2 class="inspect-heading">Timeline</h2>
+              <span class="inspect-meta" id="timelineMeta">idle</span>
             </div>
-          </div>
-          <p class="sr-only" id="sourceEditHelp">SVG source. Edits save to this session.</p>
-        </details>
-      </section>
-      <section class="inspector-section">
-        <div class="section-row">
-          <h2 class="inspect-heading">Trace</h2>
-          <span class="inspect-meta" id="jobIdLabel">no job yet</span>
-        </div>
-        <div class="stat-grid">
-          <div class="stat">
-            <span class="stat-label">TTFT</span>
-            <span class="stat-value" id="statTtft">—</span>
-          </div>
-          <div class="stat">
-            <span class="stat-label">tok/s</span>
-            <span class="stat-value" id="statTps">—</span>
-          </div>
-          <div class="stat">
-            <span class="stat-label">tokens</span>
-            <span class="stat-value" id="statTokens">0</span>
-          </div>
-          <div class="stat">
-            <span class="stat-label">elements</span>
-            <span class="stat-value" id="statNodes">0</span>
-          </div>
-        </div>
-        <div class="stat-foot">
-          <span id="statBackend" title="Checkpoint that produced this trace">backend · —</span>
-          <span id="statBytes">0 B</span>
-        </div>
-        <p class="session-meta" id="sessionMeta" hidden></p>
-        <p class="inspect-note" id="truncationNote" hidden>Partial output — the model stopped before closing the SVG</p>
-      </section>
+            <ol class="timeline" id="timeline">
+              <li class="tl-row" data-phase="encoding">
+                <span class="tl-dot" aria-hidden="true"></span>
+                <span class="tl-name">Encode image</span>
+                <span class="tl-time">—</span>
+              </li>
+              <li class="tl-row" data-phase="prefill">
+                <span class="tl-dot" aria-hidden="true"></span>
+                <span class="tl-name">Prefill vision</span>
+                <span class="tl-time">—</span>
+              </li>
+              <li class="tl-row" data-phase="streaming">
+                <span class="tl-dot" aria-hidden="true"></span>
+                <span class="tl-name">Stream SVG</span>
+                <span class="tl-time">—</span>
+              </li>
+              <li class="tl-row" data-phase="validating">
+                <span class="tl-dot" aria-hidden="true"></span>
+                <span class="tl-name">Validate output</span>
+                <span class="tl-time">—</span>
+              </li>
+            </ol>
+          </section>
 
-      <section class="inspector-section">
-        <div class="section-row">
-          <h2 class="inspect-heading">Timeline</h2>
-          <span class="inspect-meta" id="timelineMeta">idle</span>
+          <section class="inspector-section" id="warningsSection" hidden>
+            <div class="section-row">
+              <h2 class="inspect-heading">Warnings</h2>
+              <span class="inspect-meta" id="warningCount">0</span>
+            </div>
+            <ul class="warning-list" id="warningList"></ul>
+          </section>
         </div>
-        <ol class="timeline" id="timeline">
-          <li class="tl-row" data-phase="encoding">
-            <span class="tl-dot" aria-hidden="true"></span>
-            <span class="tl-name">Encode image</span>
-            <span class="tl-time">—</span>
-          </li>
-          <li class="tl-row" data-phase="prefill">
-            <span class="tl-dot" aria-hidden="true"></span>
-            <span class="tl-name">Prefill vision</span>
-            <span class="tl-time">—</span>
-          </li>
-          <li class="tl-row" data-phase="streaming">
-            <span class="tl-dot" aria-hidden="true"></span>
-            <span class="tl-name">Stream SVG</span>
-            <span class="tl-time">—</span>
-          </li>
-          <li class="tl-row" data-phase="validating">
-            <span class="tl-dot" aria-hidden="true"></span>
-            <span class="tl-name">Validate output</span>
-            <span class="tl-time">—</span>
-          </li>
-        </ol>
-      </section>
-
-      <section class="inspector-section" id="warningsSection" hidden>
-        <div class="section-row">
-          <h2 class="inspect-heading">Warnings</h2>
-          <span class="inspect-meta" id="warningCount">0</span>
-        </div>
-        <ul class="warning-list" id="warningList"></ul>
-      </section>
-
+      </div>
     </div>
   </aside>
 </main>

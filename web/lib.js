@@ -203,7 +203,9 @@ export const fmt = {
     const s = finiteNumber(value);
     if (s === null || s < 0) return '0:00.0';
     const whole = Math.floor(s);
-    const tenths = Math.floor((s - whole) * 10);
+    // Nudge binary fractions (122.1 -> .0999…) up so the clock does not
+    // round a displayed 0.1s down to 0.0.
+    const tenths = Math.floor((s - whole) * 10 + 1e-9);
     const hours = Math.floor(whole / 3600);
     const minutes = Math.floor((whole % 3600) / 60);
     const seconds = whole % 60;
@@ -759,18 +761,20 @@ export function canvasFooterText({
   hasSource = false,
   viewBox = '',
   sourceState = 'none',
+  demo = false,
 } = {}) {
   const size = formatSvgSize(viewBox);
   if (running) {
-    return size ? `SOURCE 2048² · SVG ${size}` : 'SOURCE 2048² · SVG drawing…';
+    // This is artifact provenance, not a second run-status readout: the
+    // header pill owns "STREAMING" and its clock.
+    return size ? `SOURCE 2048² · SVG ${size}` : 'SOURCE 2048² · SVG';
   }
   if (finalSvg) {
-    return [
-      `SVG ${size || 'unknown'}`,
-      `${fmt.number(elements)}`,
-      invalid ? 'invalid' : truncated ? 'partial' : 'valid',
-    ].join(' · ');
+    return [`SVG ${size || 'unknown'}`, invalid ? 'invalid' : truncated ? 'partial' : 'valid'].join(
+      ' · ',
+    );
   }
+  if (demo && elements === 0) return `${MODEL_CANVAS_LABEL} · demo mode — run the demo`;
   if (sourceState === 'loading') return `${MODEL_CANVAS_LABEL} · preparing source…`;
   if (sourceState === 'error') return `${MODEL_CANVAS_LABEL} · preview unavailable`;
   if (sourceState === 'loaded') return `${MODEL_CANVAS_LABEL} · loaded trace input`;
@@ -851,6 +855,57 @@ export function cropViewBox(
   return { x, y, width: right - x, height: bottom - y };
 }
 
+/**
+ * Map a crop rectangle from SVG user units into fractions of the square canvas
+ * preview. The paper renders with `preserveAspectRatio="xMidYMid meet"`, so a
+ * non-square viewBox is letterboxed before the crop is applied.
+ *
+ * @param {{x:number,y:number,width:number,height:number}} crop
+ * @param {{x:number,y:number,width:number,height:number}} viewBox
+ * @returns {{left:number,top:number,right:number,bottom:number,width:number,height:number}|null}
+ *   fractions in 0..1 relative to the paper
+ */
+export function cropOverlayRect(crop, viewBox) {
+  const cropX = finiteNumber(crop && crop.x);
+  const cropY = finiteNumber(crop && crop.y);
+  const cropW = finiteNumber(crop && crop.width);
+  const cropH = finiteNumber(crop && crop.height);
+  const vbX = finiteNumber(viewBox && viewBox.x);
+  const vbY = finiteNumber(viewBox && viewBox.y);
+  const vbW = finiteNumber(viewBox && viewBox.width);
+  const vbH = finiteNumber(viewBox && viewBox.height);
+  if (
+    [cropX, cropY, cropW, cropH, vbX, vbY, vbW, vbH].some((value) => value === null) ||
+    cropW <= 0 ||
+    cropH <= 0 ||
+    vbW <= 0 ||
+    vbH <= 0
+  ) {
+    return null;
+  }
+  const scale = Math.min(1 / vbW, 1 / vbH);
+  const paperX = (1 - vbW * scale) / 2;
+  const paperY = (1 - vbH * scale) / 2;
+  const left = clamp01(paperX + (cropX - vbX) * scale);
+  const top = clamp01(paperY + (cropY - vbY) * scale);
+  const right = clamp01(paperX + (cropX + cropW - vbX) * scale);
+  const bottom = clamp01(paperY + (cropY + cropH - vbY) * scale);
+  if (!(right > left) || !(bottom > top)) return null;
+  const round = (value) => Math.round(value * 1e6) / 1e6;
+  return {
+    left: round(left),
+    top: round(top),
+    right: round(right),
+    bottom: round(bottom),
+    width: round(right - left),
+    height: round(bottom - top),
+  };
+}
+
+function clamp01(value) {
+  return Math.min(1, Math.max(0, value));
+}
+
 /* ------------------------------------------------------------------ */
 /* Trace readiness and status                                          */
 /* ------------------------------------------------------------------ */
@@ -882,11 +937,14 @@ export function traceAvailability({
 export function statusView({
   online = true,
   running = false,
+  replaying = false,
   demo = false,
   cancelPending = false,
   externalBusy = false,
   errorActive = false,
   complete = false,
+  cancelled = false,
+  restored = false,
 } = {}) {
   if (!online) {
     return {
@@ -898,8 +956,16 @@ export function statusView({
   }
   if (running) {
     return demo
-      ? { kind: 'demo', label: 'Demo', title: 'Demo trace running', busy: true }
-      : { kind: 'live', label: 'Live', title: 'Trace running', busy: true };
+      ? { kind: 'demo', label: 'Streaming', title: 'Demo trace streaming', busy: true }
+      : { kind: 'live', label: 'Streaming', title: 'Trace streaming', busy: true };
+  }
+  if (replaying) {
+    return {
+      kind: 'busy',
+      label: 'Replaying',
+      title: 'Replaying the saved drawing on the canvas',
+      busy: true,
+    };
   }
   if (cancelPending) {
     return {
@@ -923,7 +989,34 @@ export function statusView({
   if (complete) {
     return { kind: 'complete', label: 'Complete', title: 'Trace complete', busy: false };
   }
+  if (cancelled) {
+    return {
+      kind: 'cancelled',
+      label: 'Cancelled',
+      title: 'Last trace was cancelled; the draft is still on the canvas',
+      busy: false,
+    };
+  }
+  if (restored) {
+    return {
+      kind: 'idle',
+      label: 'Ready',
+      title: 'Saved session loaded — ready for a new trace',
+      busy: false,
+    };
+  }
   return { kind: 'idle', label: 'Idle', title: 'Studio idle', busy: false };
+}
+
+/**
+ * The header pill is the one place a run's status and clock live.
+ * `elapsed` is appended only for a live or finished run, never for idle.
+ */
+export function statusPillText(view, { elapsed = 0, showClock = false } = {}) {
+  const label = view && view.label ? String(view.label) : 'Idle';
+  const seconds = Number(elapsed);
+  if (!showClock || !Number.isFinite(seconds) || seconds < 0) return label;
+  return `${label} · ${fmt.clock(seconds)}`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1279,6 +1372,35 @@ export function sessionCardMeta(item) {
   return `${fmt.number(stats.tokens)} tok · ${tps} tok/s · ${duration}`;
 }
 
+const AUTO_SESSION_TITLE =
+  /^\s*Vixel\s+(demo|mlx|fake|fixture)\s+(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::\d{2})?(?:\s*·\s*(retrace))?\s*$/i;
+
+/**
+ * A short label for the sessions strip. Server-generated titles all share
+ * "Vixel <backend> <date> <time>", which makes recent runs look identical;
+ * collapse those to the part that actually distinguishes them. User-named
+ * sessions keep their title and let CSS add the ellipsis.
+ */
+export function sessionCompactTitle(item) {
+  const full = sessionTitle(item);
+  const match = AUTO_SESSION_TITLE.exec(full);
+  if (!match) return full;
+  const backend = match[1].toLowerCase();
+  const time = `${match[5]}:${match[6]}`;
+  if (match[7]) return `${time} · retrace`;
+  return `${time} · ${backend}`;
+}
+
+/** Compact metadata for a session card: "252 els · 27 KB". */
+export function sessionCardCompactMeta(item) {
+  const stats = sessionStats(item);
+  const parts = [];
+  if (stats.elements > 0) parts.push(`${fmt.number(stats.elements)} els`);
+  if (stats.bytes > 0) parts.push(fmt.bytes(stats.bytes));
+  if (!parts.length && stats.tokens > 0) parts.push(`${fmt.number(stats.tokens)} tok`);
+  return parts.length ? parts.join(' · ') : 'no artifact yet';
+}
+
 /* ------------------------------------------------------------------ */
 /* Saved-trace copy                                                    */
 /* ------------------------------------------------------------------ */
@@ -1418,9 +1540,11 @@ export default {
   canvasFooterText,
   traceAvailability,
   statusView,
+  statusPillText,
   CROP_MIN_COVERAGE,
   CROP_PADDING,
   cropViewBox,
+  cropOverlayRect,
   TRUNCATION_NOTE,
   VALIDITY_HELP,
   TRUNCATION_WARNING,
@@ -1446,6 +1570,8 @@ export default {
   formatSessionParams,
   sessionMetaLine,
   sessionCardMeta,
+  sessionCompactTitle,
+  sessionCardCompactMeta,
   formatRelativeTime,
   libraryTraceLabel,
   libraryOpenLabel,

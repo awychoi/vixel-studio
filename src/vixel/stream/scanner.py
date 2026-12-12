@@ -80,6 +80,15 @@ def _valid_xml_char(codepoint: int) -> bool:
     )
 
 
+#: Codepoints rejected by :func:`_valid_xml_char`, as a translate table.
+_INVALID_XML_TABLE: dict[int, None] = {
+    **{i: None for i in range(0x20) if i not in (0x09, 0x0A, 0x0D)},
+    **{i: None for i in range(0xD800, 0xE000)},
+    0xFFFE: None,
+    0xFFFF: None,
+}
+
+
 def decode_entities(text: str) -> str:
     """Decode the five XML entities and numeric character references.
 
@@ -141,7 +150,9 @@ def strip_invalid_xml_chars(text: str) -> str:
     """
     if not isinstance(text, str):
         return ""
-    return "".join(char for char in text if _valid_xml_char(ord(char)))
+    # str.translate is ~90x faster than a per-character Python loop on the EOF
+    # tail (7.5 ms -> 0.08 ms for an 85 KB document).
+    return text.translate(_INVALID_XML_TABLE)
 
 
 def _is_name_start(char: str) -> bool:
@@ -300,6 +311,12 @@ class SvgScanner:
     def warnings(self) -> list[str]:
         """Deduplicated, human-readable warnings accumulated so far."""
         return list(self._warnings)
+
+    def warnings_since(self, index: int) -> list[str]:
+        """Only the warnings added after ``index`` (for per-chunk processing)."""
+        if index >= len(self._warnings):
+            return []
+        return list(self._warnings[index:])
 
     @property
     def halt_reason(self) -> str | None:
@@ -950,9 +967,12 @@ class SvgScanner:
             frame = self._active_growth
             if frame is not None:
                 self._emit_final_growth(frame)
-                self._emit(op.close(frame.name))
-                if self._frames and self._frames[-1] is frame:
-                    self._frames.pop()
+                if self_closing:
+                    self._emit(op.close(frame.name))
+                    if self._frames and self._frames[-1] is frame:
+                        self._frames.pop()
+                # A non-self-closing <path ...></path> stays open until its own
+                # end tag; closing here made the later </path> look unmatched.
                 self._active_growth = None
         elif self_closing:
             if self._new_node():

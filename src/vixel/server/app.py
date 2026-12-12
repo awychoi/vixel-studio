@@ -595,6 +595,11 @@ def create_app(
     async def health(request: Request) -> dict[str, Any]:
         current_service = request.app.state.service
         status = _status(current_service)
+        # GeneratorService.status() already includes a (cached) library count.
+        # Only fall back to a scan for test doubles whose status omits it.
+        library_count = status.get("library_count")
+        if not isinstance(library_count, int):
+            library_count = await run_in_threadpool(request.app.state.library.count)
         return {
             "ok": True,
             "version": VERSION,
@@ -603,7 +608,7 @@ def create_app(
             "model": _model_state(status),
             "busy": bool(status.get("busy")),
             "job": status.get("job"),
-            "library_count": request.app.state.library.count(),
+            "library_count": library_count,
             "uptime": float(status.get("uptime") or 0.0),
         }
 
@@ -953,7 +958,8 @@ def create_app(
 
     @app.get("/api/library")
     async def list_library(request: Request) -> dict[str, Any]:
-        return {"items": request.app.state.library.list()}
+        items = await run_in_threadpool(request.app.state.library.list)
+        return {"items": items}
 
     @app.get("/api/library/{library_id}/svg")
     async def library_svg(library_id: str, request: Request) -> Any:
@@ -1020,7 +1026,7 @@ def create_app(
 
     @app.get("/api/library/{library_id}/trace")
     async def library_trace(library_id: str, request: Request) -> Any:
-        trace = request.app.state.library.trace(library_id)
+        trace = await run_in_threadpool(request.app.state.library.trace, library_id)
         if trace is None:
             return _not_found("library trace not found")
         return {"ok": True, **trace}
@@ -1081,7 +1087,10 @@ def create_app(
 
     @app.delete("/api/library/{library_id}")
     async def delete_library_item(library_id: str, request: Request) -> Any:
-        if not request.app.state.library.delete(library_id):
+        removed = await run_in_threadpool(
+            request.app.state.library.delete, library_id
+        )
+        if not removed:
             return _not_found("library item not found")
         return {"ok": True}
 

@@ -1118,8 +1118,11 @@ class ConversionManager:
                         chunk = b""
                     if chunk:
                         buffer += decoder.decode(chunk)
-                        while "\n" in buffer:
-                            line, buffer = buffer.split("\n", 1)
+                        # Split once per chunk. The old split("\n", 1) loop
+                        # copied the unprocessed tail once per line (O(n²)).
+                        lines = buffer.split("\n")
+                        buffer = lines.pop()
+                        for line in lines:
                             handle_line(line)
                     else:
                         break

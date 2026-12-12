@@ -101,7 +101,7 @@ const editorTheme = EditorView.theme(
       height: '100%',
       backgroundColor: 'transparent',
       color: '#b8c1cd',
-      fontSize: '11.5px',
+      fontSize: '12px',
       letterSpacing: '0',
     },
     '&.cm-focused': { outline: 'none' },
@@ -136,7 +136,8 @@ const editorTheme = EditorView.theme(
       backgroundColor: 'rgba(232, 180, 90, .26)',
     },
     '.cm-matchingBracket': {
-      backgroundColor: 'rgba(126, 224, 184, .16)',
+      backgroundColor: 'rgba(126, 224, 184, .18)',
+      color: '#e8e4da',
       outline: '1px solid rgba(126, 224, 184, .4)',
     },
     '.cm-hover-line': {
@@ -452,6 +453,9 @@ export function createSvgEditor({
     },
     focus() {
       view.focus();
+    },
+    measure() {
+      view.requestMeasure();
     },
     destroy() {
       view.contentDOM.removeEventListener('beforeinput', onBeforeInput);

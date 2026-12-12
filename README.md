@@ -1,8 +1,8 @@
 ![Vixel Studio](docs/assets/vixel-studio-lockup.svg)
 
-Drop an image and watch Unlimited-SVG model draw it as an editable SVG, stroke by stroke. It runs locally on the Mac with MLX. Models can be downloaded and converted to MLX within the app.
+Drop an image and watch the Unlimited-SVG model draw it as an editable SVG, stroke by stroke. It runs locally on Apple Silicon with MLX, and the app can download and convert models to MLX.
 
-![Vixel Studio after tracing a sunset illustration, showing the source image, generation controls, finished SVG, the Draw / SVG / Edit inspector, and the inline code editor](docs/assets/studio.jpg)
+![Vixel Studio after tracing a sunset illustration, showing the source image, generation controls, the split source/SVG canvas, one COMPLETE status pill, the live telemetry strip, and the full-height Code editor](docs/assets/studio.jpg)
 
 ## Requirements
 
@@ -42,15 +42,15 @@ Set `VIXEL_PORT`, `VIXEL_MODEL_DIR`, or `VIXEL_LIBRARY_DIR` to move the port, ch
 
 ## Use it
 
-Drop, paste, or choose an image: PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC/HEIF, or AVIF. Pick a temperature (0 to 0.3 for charts and diagrams, 0.5 to 0.8 for photos), set a token budget, then trace. Paths appear while the model writes. Finished runs are validated and saved to **Sessions** under `library/`, with SVG and PNG downloads.
+Drop, paste, or choose an image: PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC/HEIF, or AVIF. Pick a temperature (0 to 0.3 for charts and diagrams, 0.5 to 0.8 for photos), set a token budget, optionally name the run in the inline title, then trace. Paths appear while the model writes. Finished runs are validated and saved to **Sessions** under `library/`, with SVG and PNG downloads. One header pill owns the run state and elapsed time; live tokens, speed, and element count stay in a strip above the inspector tabs.
 
 Source image, the repaired SVG, the raw token trace, and the run stats are stored per session, retrievable anytime.
 
-The inspector has three source views. **Draw** is the raw token feed, marked with a pulsing dot while tokens arrive; its play control replays a saved session on the canvas at 1×, 2× or 4× without invoking the model. **SVG** is the cleaned, validated document saved in the session. **Edit** is an editable copy of that document, saved into the session as `edit.svg`; the canvas follows the active tab, so switching tabs shows the raw, saved, and edited versions of the same drawing.
+The inspector is split into **Code**, **Edit**, and **Metrics** tabs, with the live telemetry strip kept above them. **Code** opens two source views. **Draw** is the raw token feed, marked with a pulsing dot while tokens arrive; its play control replays a saved session on the canvas at 1×, 2× or 4× without invoking the model. **SVG** is the cleaned, validated document saved in the session. **Edit** is an editable copy of that document, saved into the session as `edit.svg`; the canvas follows the active tab, so switching tabs shows the raw, saved, and edited versions of the same drawing. **Metrics** holds TTFT, total time, characters, attempts, the phase timeline, and warnings.
 
-**SVG** and **Edit** open in a local code editor (CodeMirror, XML highlighting, line numbers). **Edit** previews each valid, sanitized change after a 250 ms debounce, then writes the edit into the session; **Undo**, **Redo**, and **Reset** (remove the saved edit) sit in the editor bar. Hovering a line outlines the element it draws, and hovering the canvas highlights its source line. An invalid draft never paints — the canvas keeps the last valid document and says so. Copy and Download export the active tab's document.
+**SVG** and **Edit** open in a local code editor (CodeMirror, XML highlighting, line numbers). **Edit** previews each valid, sanitized change after a 250 ms debounce, then writes the edit into the session; **Undo**, **Redo**, and **Reset** (remove the saved edit) sit in the editor bar. Hovering a line outlines the element it draws, and hovering the canvas highlights its source line. An invalid draft never paints: the canvas keeps the last valid document and says so. Copy and Download export the active tab's document.
 
-**Compare** pairs any two of **Image**, **Draw**, **SVG**, and **Edit** with a draggable split. The footer zooms the canvas from 25% to 400% (⌘/Ctrl-scroll also works). In **Edit**, click an element and drag to move it, or drag a corner handle to resize it; the transform is written back to the code and can be undone. Both sidebars collapse from the icons in the topbar, and the layout is remembered.
+The canvas footer has a **SVG / Split / Source** segmented control. **Split** compares the source with the current output on a centered, draggable handle; the **Pair** menu still lets you choose any two of **Image**, **Draw**, **SVG**, and **Edit**. **Crop** previews the exact export frame on the canvas, and **↓ SVG** is the primary export alongside **↓ PNG** and **Copy**. The footer zooms the canvas from 25% to 400% (⌘/Ctrl-scroll also works). In **Edit**, click an element and drag to move it, or drag a corner handle to resize it; the transform is written back to the code and can be undone. Both sidebars collapse from the icons at their own edge of the topbar, and the layout is remembered. **Seed** lives under **Advanced** so the source and core generation controls stay in view.
 
 ## Troubleshooting
 

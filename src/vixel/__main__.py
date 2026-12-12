@@ -127,8 +127,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_demo(args: argparse.Namespace) -> int:
-    # The demo command is a one-click experience: always open the page.
-    args.open = True
+    # Respect --open. Opening the user's default browser is a side effect that
+    # scripts, tests, and headless/QA runs must be able to opt out of; a demo
+    # server started without --open prints its URL instead. (Previously this
+    # forced args.open = True, so `vixel demo` could not run headless.)
     return _serve(args, demo=True)
 
 
@@ -206,7 +208,9 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     if not trace.is_file():
         print(f"missing demo trace: {trace}", file=sys.stderr)
         return 1
-    raw = ""
+    import json
+
+    raw_parts: list[str] = []
     scanner = SvgScanner()
     op_count = 0
     with trace.open(encoding="utf-8") as fh:
@@ -214,11 +218,11 @@ def cmd_selftest(args: argparse.Namespace) -> int:
             line = line.strip()
             if not line:
                 continue
-            import json
-
-            chunk = json.loads(line).get("d") or json.loads(line).get("text") or ""
-            raw += chunk
+            item = json.loads(line)
+            chunk = item.get("d") or item.get("text") or ""
+            raw_parts.append(chunk)
             op_count += len(scanner.feed(chunk))
+    raw = "".join(raw_parts)
     op_count += len(scanner.finish())
     svg, warnings = repair_svg(raw)
     result = validate_svg(svg)
